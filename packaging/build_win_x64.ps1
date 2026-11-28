@@ -47,14 +47,17 @@ Compress-Archive -Path $PortableStage -DestinationPath $ZipPath -CompressionLeve
 Write-Host "==> Portable archive created: $ZipPath" -ForegroundColor Green
 
 # 若本机已安装 Inno Setup，自动生成标准 Windows x64 安装程序
-$Iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
-if (-not $Iscc) {
+$IsccCmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+$IsccPath = $null
+if ($IsccCmd) {
+    $IsccPath = $IsccCmd.Source
+} else {
     $DefaultIscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-    if (Test-Path $DefaultIscc) { $Iscc = Get-Item $DefaultIscc }
+    if (Test-Path $DefaultIscc) { $IsccPath = $DefaultIscc }
 }
-if ($Iscc) {
+if ($IsccPath) {
     Write-Host "==> Running Inno Setup to build x64 installer..." -ForegroundColor Cyan
-    & $Iscc.FullName "/DMyAppVersion=$Version" "packaging\installer.iss"
+    & $IsccPath "/DMyAppVersion=$Version" "packaging\installer.iss"
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed." }
     Write-Host "==> Installer created in: $ReleaseDir" -ForegroundColor Green
 } else {
