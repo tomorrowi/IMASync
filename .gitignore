@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Build & packaging outputs
+build/
+dist/
+release/
+Output/
+*.exe
+*.msi
+*.zip
+
+# Local runtime data, logs & personal test files (NEVER commit secrets or private documents)
+data/
+logs/
+WPS_Test/
+*.db
+*.db-wal
+*.db-shm
+*.log
+.env
+.env.*
+*.secret
+config.local.json
+portable.flag
+docs/mvp_api_probe.json
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
