@@ -21,15 +21,21 @@ _REGISTERED_SECRETS: Set[str] = set()
 # 匹配常见敏感键值（JSON / Header / Key=Value 形式）
 _SENSITIVE_FIELD_PATTERN = re.compile(
     r"(?i)"
-    r"([\"']?(?:ima-openapi-apikey|ima-openapi-clientid|api[_-]?key|client[_-]?id|"
+    r"([\"']?(?:ima-openapi-apikey|ima-openapi-clientid|x-ima-cookie|ima-token|ima-refresh-token|"
+    r"refresh[_-]?token|api[_-]?key|client[_-]?id|"
     r"secret[_-]?key|secret[_-]?id|tmp[_-]?secret[_-]?key|tmp[_-]?secret[_-]?id|"
     r"session[_-]?token|x-cos-security-token|authorization|token)[\"']?"
-    r"\s*[:=]\s*[\"']?)([^\"',\s\}\]]+)"
+    r"\s*[:=]\s*[\"']?)([^\"',\r\n\}\]]+)"
 )
 
 _SENSITIVE_DICT_KEYS = {
     "ima-openapi-apikey",
     "ima-openapi-clientid",
+    "x-ima-cookie",
+    "ima-token",
+    "ima-refresh-token",
+    "refresh_token",
+    "refreshtoken",
     "apikey",
     "api_key",
     "client_id",

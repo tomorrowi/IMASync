@@ -12,19 +12,24 @@ import logging
 from pathlib import Path
 import sys
 import threading
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
-import customtkinter as ctk
 from PIL import Image, ImageDraw
-import pystray
+
+try:
+    import pystray as _pystray
+except ImportError:  # pragma: no cover - Qt 6 版本已内置 QSystemTrayIcon，不再强制依赖 pystray
+    _pystray = None
 
 logger = logging.getLogger("normsync.ui.tray")
 
 _WM_LBUTTONUP = 0x0202
 _WM_RBUTTONUP = 0x0205
 
+_TrayBase: Any = _pystray.Icon if _pystray is not None else object
 
-class _ThemedTrayIcon(pystray.Icon):
+
+class _ThemedTrayIcon(_TrayBase):
     """扩展 pystray.Icon：在 Windows 上接管托盘右键事件，弹出与软件主题一致的深色/浅色菜单。"""
 
     def __init__(
@@ -63,8 +68,10 @@ def get_app_icon_path() -> Optional[Path]:
         candidates.append(Path(sys.executable).resolve().parent / "assets" / "app.ico")
     candidates.append(Path(__file__).resolve().parents[3] / "assets" / "app.ico")
     try:
+        import customtkinter as _ctk
+
         candidates.append(
-            Path(ctk.__file__).resolve().parent
+            Path(_ctk.__file__).resolve().parent
             / "assets"
             / "icons"
             / "CustomTkinter_icon_Windows.ico"
@@ -129,21 +136,24 @@ class SystemTrayManager:
         self._on_quit = on_quit
         self._on_right_click = on_right_click
         self._tooltip = tooltip
-        self._icon: Optional[pystray.Icon] = None
+        self._icon: Optional[Any] = None
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
 
     def start(self) -> None:
         """在后台守护线程启动系统托盘图标。"""
+        if _pystray is None:
+            logger.debug("pystray 未安装，跳过旧版托盘启动。")
+            return
         with self._lock:
             if self._icon is not None:
                 return
-            menu = pystray.Menu(
-                pystray.MenuItem("显示主窗口", lambda _icon, _item: self._on_show(), default=True),
-                pystray.MenuItem("立即全量扫描", lambda _icon, _item: self._on_scan_now()),
-                pystray.MenuItem("启动 / 停止同步", lambda _icon, _item: self._on_toggle_pause()),
-                pystray.Menu.SEPARATOR,
-                pystray.MenuItem("退出 IMA Sync", lambda _icon, _item: self._on_quit()),
+            menu = _pystray.Menu(
+                _pystray.MenuItem("显示主窗口", lambda _icon, _item: self._on_show(), default=True),
+                _pystray.MenuItem("立即全量扫描", lambda _icon, _item: self._on_scan_now()),
+                _pystray.MenuItem("启动 / 停止同步", lambda _icon, _item: self._on_toggle_pause()),
+                _pystray.Menu.SEPARATOR,
+                _pystray.MenuItem("退出 IMA Sync", lambda _icon, _item: self._on_quit()),
             )
             if sys.platform == "win32" and self._on_right_click is not None:
                 self._icon = _ThemedTrayIcon(
@@ -155,7 +165,7 @@ class SystemTrayManager:
                     on_right_click=self._on_right_click,
                 )
             else:
-                self._icon = pystray.Icon(
+                self._icon = _pystray.Icon(
                     name="IMA Sync",
                     icon=create_tray_icon_image(),
                     title=self._tooltip,

@@ -10,9 +10,10 @@ import logging
 import mimetypes
 from pathlib import Path
 import time
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-import requests
+if TYPE_CHECKING:
+    import requests
 
 from normsync.config import ImaApiConfig
 from normsync.credentials import ImaCredentials
@@ -118,7 +119,12 @@ class ImaOpenApiClient:
     ) -> None:
         self._credentials = credentials
         self._config = config or ImaApiConfig()
-        self._session = session or requests.Session()
+        if session is None:
+            import requests as _requests
+
+            self._session = _requests.Session()
+        else:
+            self._session = session
 
     def _build_headers(self) -> Dict[str, str]:
         return {
@@ -130,6 +136,8 @@ class ImaOpenApiClient:
 
     def _post(self, action: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         """发送带有限重试与明确错误分类的 OpenAPI POST 请求。"""
+        import requests as _requests
+
         url = self._config.endpoint(action)
         last_exc: Optional[Exception] = None
 
@@ -141,7 +149,7 @@ class ImaOpenApiClient:
                     headers=self._build_headers(),
                     timeout=self._config.timeout_seconds,
                 )
-            except requests.RequestException as exc:
+            except _requests.RequestException as exc:
                 last_exc = exc
                 logger.warning(
                     "调用 %s 网络异常（第 %d/%d 次）: %s",
@@ -315,12 +323,22 @@ class ImaOpenApiClient:
                         continue
                     item = dict(raw)
                     title = str(item.get("title") or item.get("name") or "").strip()
-                    # 判断是否为文件夹（实测文件 media_type=1 为 PDF；文件夹通常含 folder_id 且无 media_id 或 media_type 表示文件夹）
+                    # 判断是否为文件夹：
+                    # 1) 实测 IMA OpenAPI 真实返回格式：media_type == 99 且 media_id 形如 "folder_7532417162172793"
+                    # 2) 兼容旧版/Mock 格式：含 folder_id 且无 media_id，或 item_type == "folder"
                     sub_folder_id = str(item.get("folder_id") or "")
                     media_id = str(item.get("media_id") or "")
-                    is_folder = bool(sub_folder_id and not media_id) or str(
-                        item.get("item_type", "")
-                    ).lower() == "folder"
+                    raw_media_type = item.get("media_type")
+                    is_folder = (
+                        raw_media_type in (99, "99")
+                        or media_id.startswith("folder_")
+                        or bool(sub_folder_id and not media_id)
+                        or str(item.get("item_type", "")).lower() == "folder"
+                    )
+                    if is_folder and not sub_folder_id and media_id:
+                        sub_folder_id = media_id
+                    if is_folder and sub_folder_id:
+                        item["folder_id"] = sub_folder_id
 
                     item["remote_rel_dir"] = rel_dir
                     item["is_folder"] = is_folder

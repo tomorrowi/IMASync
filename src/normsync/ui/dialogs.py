@@ -186,6 +186,8 @@ class FileDetailDialog(ctk.CTkToplevel):
         on_ignore: Callable[[str], None],
         on_unignore: Callable[[str], None],
         on_cancel_delete: Callable[[str], None],
+        on_execute_delete: Optional[Callable[[str], None]] = None,
+        on_auto_resolve: Optional[Callable[[str], None]] = None,
         allow_state_actions: bool = True,
         show_logs_section: bool = True,
         on_close: Optional[Callable[[], None]] = None,
@@ -198,6 +200,8 @@ class FileDetailDialog(ctk.CTkToplevel):
         self._on_ignore = on_ignore
         self._on_unignore = on_unignore
         self._on_cancel_delete = on_cancel_delete
+        self._on_execute_delete = on_execute_delete
+        self._on_auto_resolve = on_auto_resolve
         self._on_close = on_close
         self._closed = False
 
@@ -409,7 +413,39 @@ class FileDetailDialog(ctk.CTkToplevel):
         footer.pack(fill=tk.X)
 
         if allow_state_actions:
+            if record.sync_status in (SyncStatus.MANUAL_REQUIRED, SyncStatus.FAILED) and self._on_auto_resolve is not None:
+                is_conflict = "同名" in (record.pending_action or "")
+                res_lbl = "以本地覆盖云端" if is_conflict else "立即自动同步"
+                ctk.CTkButton(
+                    footer,
+                    text=res_lbl,
+                    width=116 if is_conflict else 104,
+                    height=32,
+                    corner_radius=9,
+                    fg_color=p.cta_bg,
+                    hover_color=p.cta_hover,
+                    text_color=p.cta_fg,
+                    font=t.FONT_BODY_BOLD,
+                    cursor="hand2",
+                    command=lambda: self._run_and_close(lambda: self._on_auto_resolve(record.file_uid)),
+                ).pack(side=tk.LEFT, padx=(0, 8))
             if record.sync_status == SyncStatus.DELETE_CANDIDATE:
+                if self._on_execute_delete is not None:
+                    ctk.CTkButton(
+                        footer,
+                        text="删除云端",
+                        width=86,
+                        height=32,
+                        corner_radius=9,
+                        fg_color=p.btn_bg,
+                        hover_color=p.btn_hover,
+                        text_color=p.accent_red,
+                        border_width=1,
+                        border_color=p.btn_border,
+                        font=t.FONT_BODY_BOLD,
+                        cursor="hand2",
+                        command=lambda: self._run_and_close(lambda: self._on_execute_delete(record.file_uid)),
+                    ).pack(side=tk.LEFT, padx=(0, 8))
                 self._action_btn(
                     footer,
                     "保留云端",

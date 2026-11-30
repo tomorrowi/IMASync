@@ -24,16 +24,27 @@ from normsync.config import (
 from normsync.credentials import (
     CredentialStatus,
     ImaCredentials,
+    ImaWebSession,
     LocalCredentialCandidate,
+    WebSessionStatus,
     delete_credentials,
+    delete_web_session,
     discover_local_ima_credentials,
     get_credential_status,
+    get_web_session_status,
     load_credentials,
+    parse_web_session_text,
     save_credentials,
+    save_web_session,
 )
 from normsync.db.models import FileRecord, SyncLogEntry, SyncStats, SyncStatus
 from normsync.db.repository import SyncRepository
+from normsync.ima.backend_operator import ImaBackendOperator, launch_qr_login_flow
 from normsync.ima.client import ImaOpenApiClient
+from normsync.ima.desktop_operator import (
+    DesktopOperatorStatus,
+    ImaDesktopOperatorProtocol,
+)
 from normsync.scanner.local_scanner import SkippedFilesSummary, collect_skipped_files
 from normsync.sync.engine import SyncCycleSummary, SyncEngine
 from normsync.sync.initializer import InitialSyncPlan, InitialSyncPlanner
@@ -96,12 +107,16 @@ class AppController:
         config_path: Optional[Path] = None,
         db_path: Optional[Path] = None,
         client_factory: Optional[Callable[[], ImaOpenApiClient]] = None,
+        desktop_operator_factory: Optional[Callable[[], Optional[ImaDesktopOperatorProtocol]]] = None,
     ) -> None:
         self._config_path = config_path or default_config_file()
         self._db_path = db_path or default_db_file()
         self._repo = SyncRepository(self._db_path)
         self._config = self._load_or_default_config()
         self._client_factory = client_factory or self._default_client_factory
+        self._backend_operator = ImaBackendOperator(kb_id_resolver=self._resolve_kb_id_by_name)
+        self._custom_operator_factory = desktop_operator_factory
+        self._desktop_operator_factory = desktop_operator_factory or self._default_desktop_operator_factory
 
         self._engines: Dict[str, SyncEngine] = {}
         self._watchers: Dict[str, List[WpsDirectoryWatcher]] = {}
@@ -112,6 +127,7 @@ class AppController:
         self._last_remote_counts: Dict[str, int] = {}
         self._last_remote_only: Dict[str, List[Dict[str, Any]]] = {}
         self._last_skipped: Dict[str, SkippedFilesSummary] = {}
+        self._scanning_skipped_kbs: set[str] = set()
 
         # 启动时自动清理历史数据库中未上传的不支持格式（如 DWG / ZIP），不再污染待处理清单
         purged = self._repo.purge_unsupported_unsynced_files(IMA_SUPPORTED_EXTENSIONS)
@@ -130,6 +146,69 @@ class AppController:
     def _default_client_factory() -> ImaOpenApiClient:
         creds = load_credentials()
         return ImaOpenApiClient(creds)
+
+    def _resolve_kb_id_by_name(self, kb_name: str) -> str:
+        want = str(kb_name or "").strip()
+        for task in self._config.kb_tasks:
+            if task.ima_kb_name.strip() == want and task.ima_kb_id.strip():
+                return task.ima_kb_id.strip()
+        if self._config.ima_kb_name.strip() == want and self._config.ima_kb_id.strip():
+            return self._config.ima_kb_id.strip()
+        return ""
+
+    def _default_desktop_operator_factory(self) -> Optional[ImaDesktopOperatorProtocol]:
+        if not self._config.desktop_automation_enabled:
+            return None
+        return self._backend_operator
+
+    def get_desktop_operator_status(self) -> DesktopOperatorStatus:
+        """检测独立后台静默 API 会话可用性（非侵入式）。"""
+        if self._custom_operator_factory is not None:
+            op = self._custom_operator_factory()
+            if op is not None:
+                return op.check_available()
+        return self._backend_operator.check_available()
+
+    def test_desktop_operator_connection(self) -> tuple[bool, str]:
+        """主动连通测试：验证 IMA 后台静默 API 会话有效（必要时自动续期小票）。"""
+        if self._custom_operator_factory is not None:
+            op = self._custom_operator_factory()
+            test_fn = getattr(op, "test_connection", None)
+            if callable(test_fn):
+                return test_fn()
+        return self._backend_operator.test_connection()
+
+    @staticmethod
+    def get_web_session_status() -> WebSessionStatus:
+        """查询本机 Windows 凭据管理器中保存的 IMA 后台静默 API 授权状态。"""
+        return get_web_session_status()
+
+    def authorize_web_session_via_qr(self, *, timeout_seconds: float = 180.0) -> tuple[ImaWebSession, str]:
+        """弹出一次性隔离扫码窗口完成授权，加密保存会话并立即在线验证连通性。"""
+        session = launch_qr_login_flow(timeout_seconds=timeout_seconds)
+        save_web_session(session)
+        self.invalidate_clients()
+        ok, msg = self._backend_operator.test_connection()
+        if not ok:
+            raise ValueError(f"扫码已完成但后台连通校验失败：{msg}")
+        return session, msg
+
+    def save_web_session_from_text(self, raw_text: str) -> tuple[ImaWebSession, str]:
+        """从剪贴板文本智能解析并保存 IMA 后台 API 会话，同时在线验证有效性。"""
+        session = parse_web_session_text(raw_text)
+        save_web_session(session)
+        self.invalidate_clients()
+        ok, msg = self._backend_operator.test_connection()
+        if not ok:
+            delete_web_session()
+            self.invalidate_clients()
+            raise ValueError(f"已解析会话但后台接口验证未通过：{msg}")
+        return session, msg
+
+    def clear_web_session(self) -> None:
+        """清除本机保存的 IMA 后台 API 授权会话。"""
+        delete_web_session()
+        self.invalidate_clients()
 
     @property
     def config(self) -> SyncConfig:
@@ -152,6 +231,14 @@ class AppController:
                 or old.delete_max_batch_ratio != new_config.delete_max_batch_ratio
                 or old.delete_grace_hours != new_config.delete_grace_hours
                 or old.test_kb_only != new_config.test_kb_only
+                or old.desktop_automation_enabled != new_config.desktop_automation_enabled
+                or old.auto_create_folders != new_config.auto_create_folders
+                or old.sync_empty_folders != new_config.sync_empty_folders
+                or old.auto_rename_move != new_config.auto_rename_move
+                or old.auto_update_content != new_config.auto_update_content
+                or old.delete_policy != new_config.delete_policy
+                or old.auto_delete_remote != new_config.auto_delete_remote
+                or old.ima_exe_path != new_config.ima_exe_path
             )
             self._config = new_config
             self._config.save_json(self._config_path)
@@ -166,6 +253,7 @@ class AppController:
     def invalidate_clients(self) -> None:
         """更新或清除 IMA 凭证后立即失效所有已缓存的引擎客户端，无需重启软件即可生效。"""
         with self._lock:
+            self._backend_operator.invalidate()
             running = list(self._running_kbs)
             for kb_id in list(self._engines.keys()):
                 if kb_id not in self._running_kbs:
@@ -357,10 +445,16 @@ class AppController:
                 raise ValueError(f"未配置目标知识库任务: {kb_id}")
             if kb_id not in self._engines:
                 client = self._client_factory()
+                desktop_op = (
+                    self._desktop_operator_factory()
+                    if self._config.desktop_automation_enabled
+                    else None
+                )
                 self._engines[kb_id] = SyncEngine(
                     config=self._config.for_task(task),
                     repo=self._repo,
                     client=client,
+                    desktop_operator=desktop_op,
                 )
             return self._engines[kb_id]
 
@@ -501,6 +595,14 @@ class AppController:
             merged.manual_queued += s.manual_queued
             merged.delete_candidates += s.delete_candidates
             merged.failed += s.failed
+            merged.folders_created += s.folders_created
+            merged.folders_renamed += s.folders_renamed
+            merged.folders_deleted += s.folders_deleted
+            merged.auto_renamed += s.auto_renamed
+            merged.auto_moved += s.auto_moved
+            merged.auto_updated += s.auto_updated
+            merged.auto_deleted += s.auto_deleted
+            merged.manual_healed += s.manual_healed
             if s.paused_reason:
                 reasons.append(s.paused_reason)
         merged.paused_reason = "；".join(reasons)
@@ -600,6 +702,91 @@ class AppController:
             engine = self._ensure_engine(kb_id)
             return engine.cancel_delete_candidate(file_uid)
         return False
+
+    def execute_delete_candidate(self, file_uid: str) -> bool:
+        """立即通过本机 IMA 桌面客户端执行指定待删除文件的云端删除。"""
+        rec = self._repo.get_file(file_uid)
+        if not rec or rec.sync_status != SyncStatus.DELETE_CANDIDATE:
+            return False
+        kb_id = rec.ima_kb_id or self._config.active_kb_id
+        if kb_id and self._config.get_task(kb_id):
+            engine = self._ensure_engine(kb_id)
+            return engine.execute_delete_candidate(file_uid)
+        return False
+
+    def execute_delete_candidates(self, file_uids: Sequence[str]) -> Dict[str, Any]:
+        """批量执行所选待删除文件的云端删除。"""
+        deleted = 0
+        errors: List[str] = []
+        for uid in file_uids:
+            try:
+                if self.execute_delete_candidate(uid):
+                    deleted += 1
+            except Exception as exc:
+                errors.append(str(exc))
+        return {"deleted": deleted, "errors": errors}
+
+    def auto_resolve_manual_files(
+        self,
+        file_uids: Sequence[str],
+        *,
+        allow_overwrite_conflict: bool = True,
+    ) -> Dict[str, Any]:
+        """批量一键自动修复所选的 `MANUAL_REQUIRED` / `FAILED` 文件。"""
+        resolved = 0
+        errors: List[str] = []
+        for uid in file_uids:
+            rec = self._repo.get_file(uid)
+            if not rec:
+                continue
+            kb_id = rec.ima_kb_id or self._config.active_kb_id
+            if not kb_id or not self._config.get_task(kb_id):
+                continue
+            try:
+                if self._ensure_engine(kb_id).auto_resolve_manual_file(
+                    uid,
+                    allow_overwrite_conflict=allow_overwrite_conflict,
+                ):
+                    resolved += 1
+            except Exception as exc:
+                errors.append(f"{rec.file_name}: {exc}")
+        return {"resolved": resolved, "errors": errors}
+
+    def delete_remote_only_items(self, items: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+        """批量删除用户确认清理的「仅云端」多余文件，并刷新对应缓存。"""
+        deleted = 0
+        errors: List[str] = []
+        deleted_mids_by_kb: Dict[str, set[str]] = {}
+        for it in items:
+            kb_id = str(it.get("_kb_id") or "")
+            media_id = str(it.get("media_id") or "")
+            title = str(it.get("normalized_title") or it.get("title") or "")
+            rel_dir = str(it.get("remote_rel_dir") or "").strip("/")
+            if not kb_id or not media_id or not self._config.get_task(kb_id):
+                continue
+            try:
+                if self._ensure_engine(kb_id).delete_remote_only_item(
+                    media_id=media_id,
+                    title=title,
+                    remote_rel_dir=rel_dir,
+                ):
+                    deleted += 1
+                    deleted_mids_by_kb.setdefault(kb_id, set()).add(media_id)
+            except Exception as exc:
+                errors.append(f"{title or media_id}: {exc}")
+
+        with self._lock:
+            for kb_id, removed_mids in deleted_mids_by_kb.items():
+                if kb_id in self._last_remote_only:
+                    self._last_remote_only[kb_id] = [
+                        r for r in self._last_remote_only[kb_id]
+                        if str(r.get("media_id") or "") not in removed_mids
+                    ]
+                if kb_id in self._last_remote_counts:
+                    self._last_remote_counts[kb_id] = max(
+                        0, self._last_remote_counts[kb_id] - len(removed_mids)
+                    )
+        return {"deleted": deleted, "errors": errors}
 
     def ignore_files(self, file_uids: Sequence[str]) -> int:
         """批量忽略选中的文件，将其移出待处理清单。"""
@@ -781,7 +968,12 @@ class AppController:
             return []
         return self._repo.list_active_files(kb_id=scope)
 
-    def get_file_filter_counts(self, kb_id: Optional[str] = None) -> Dict[str, int]:
+    def get_file_filter_counts(
+        self,
+        kb_id: Optional[str] = None,
+        *,
+        allow_sync_scan: bool = True,
+    ) -> Dict[str, int]:
         """返回指定范围内各文件筛选分组的数量，供文件页筛选胶囊展示。"""
         snap = self.get_dashboard_snapshot(kb_id or ALL_KBS_SCOPE)
         st = snap.stats
@@ -796,7 +988,9 @@ class AppController:
             FILE_FILTER_SYNCED: st.synced,
             FILE_FILTER_IGNORED: ignored_cnt,
             FILE_FILTER_ALL: st.total_tracked + ignored_cnt,
-            FILE_FILTER_UNSUPPORTED: len(self.list_unsupported_items(kb_id)),
+            FILE_FILTER_UNSUPPORTED: len(
+                self.list_unsupported_items(kb_id, allow_sync_scan=allow_sync_scan)
+            ),
             FILE_FILTER_REMOTE_ONLY: len(snap.remote_only_items),
         }
 
@@ -815,11 +1009,13 @@ class AppController:
                 results.append({**it, "_kb_id": kid, "_kb_name": kb_name})
         return results
 
-    def get_kb_skipped_summary(self, kb_id: str) -> SkippedFilesSummary:
-        """返回指定知识库目录中自动跳过的压缩包/不支持格式汇总（无缓存时执行轻量文件名扫描）。"""
+    def get_kb_skipped_summary(self, kb_id: str, *, allow_sync_scan: bool = True) -> SkippedFilesSummary:
+        """返回指定知识库目录中自动跳过的压缩包/不支持格式汇总（可配置仅读缓存，避免阻塞 UI 线程）。"""
         cached = self._last_skipped.get(kb_id)
         if cached is not None and (cached.items or (not cached.archive_files and not cached.unsupported_files)):
             return cached
+        if not allow_sync_scan:
+            return SkippedFilesSummary()
         task = self._config.get_task(kb_id)
         if task is None or not task.normalized_dirs():
             return SkippedFilesSummary()
@@ -827,7 +1023,66 @@ class AppController:
         self._last_skipped[kb_id] = summary
         return summary
 
-    def list_unsupported_items(self, kb_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    def trigger_async_skipped_scan(
+        self,
+        kb_ids: Optional[Sequence[str]] = None,
+        *,
+        on_done: Optional[Callable[[], None]] = None,
+    ) -> bool:
+        """在后台线程异步预热未缓存知识库的跳过文件统计，彻底避免启动/切页时同步遍历大目录卡死界面。"""
+        if kb_ids is None:
+            candidates = [t.ima_kb_id for t in self._config.kb_tasks]
+        else:
+            candidates = [kid for kid in kb_ids if kid and kid != ALL_KBS_SCOPE]
+
+        pending: List[tuple[str, List[Path]]] = []
+        with self._lock:
+            for kid in candidates:
+                if kid in self._last_skipped or kid in self._scanning_skipped_kbs:
+                    continue
+                task = self._config.get_task(kid)
+                if task is None:
+                    continue
+                dirs = [Path(d) for d in task.normalized_dirs()]
+                if not dirs:
+                    self._last_skipped[kid] = SkippedFilesSummary()
+                    continue
+                self._scanning_skipped_kbs.add(kid)
+                pending.append((kid, dirs))
+
+        if not pending:
+            return False
+
+        def _worker() -> None:
+            changed = False
+            try:
+                for kid, dirs in pending:
+                    try:
+                        summary = collect_skipped_files(dirs)
+                        with self._lock:
+                            self._last_skipped[kid] = summary
+                        changed = True
+                    except Exception as exc:
+                        logger.debug("后台扫描跳过文件失败 (%s): %s", kid, exc)
+                    finally:
+                        with self._lock:
+                            self._scanning_skipped_kbs.discard(kid)
+            finally:
+                if changed and on_done is not None:
+                    try:
+                        on_done()
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_worker, name="normsync-skipped-scan", daemon=True).start()
+        return True
+
+    def list_unsupported_items(
+        self,
+        kb_id: Optional[str] = None,
+        *,
+        allow_sync_scan: bool = True,
+    ) -> List[Dict[str, Any]]:
         """返回指定知识库（或全部知识库）中被自动跳过的不支持格式与压缩包文件列表。"""
         if kb_id and kb_id != ALL_KBS_SCOPE:
             target_tasks = [t for t in self._config.kb_tasks if t.ima_kb_id == kb_id]
@@ -836,7 +1091,7 @@ class AppController:
 
         results: List[Dict[str, Any]] = []
         for task in target_tasks:
-            summary = self.get_kb_skipped_summary(task.ima_kb_id)
+            summary = self.get_kb_skipped_summary(task.ima_kb_id, allow_sync_scan=allow_sync_scan)
             for item in summary.items:
                 results.append(
                     {

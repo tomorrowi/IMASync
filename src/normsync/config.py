@@ -13,15 +13,24 @@ import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 
-# 腾讯 IMA OpenAPI 官方基础地址、凭证管理页与路径前缀
+# 腾讯 IMA OpenAPI 官方基础地址、凭证管理页、网页知识库地址与路径前缀
 IMA_API_BASE_URL = "https://ima.qq.com"
 IMA_AGENT_INTERFACE_URL = "https://ima.qq.com/agent-interface"
+IMA_WIKIS_WEB_URL = "https://ima.qq.com/wikis"
 IMA_WIKI_API_PREFIX = "/openapi/wiki/v1"
+IMA_CGI_API_PREFIX = "/cgi-bin"
 
 # Windows Credential Manager 服务命名空间（保留原命名以兼容已保存的本机凭据）
 KEYRING_SERVICE_NAME = "NormSync.ima.openapi"
 KEYRING_CLIENT_ID_KEY = "client_id"
 KEYRING_API_KEY_KEY = "api_key"
+
+# 独立静默后台 API 会话凭据命名空间（仅加密存于 Windows Credential Manager）
+KEYRING_WEB_SESSION_SERVICE_NAME = "NormSync.ima.web_session"
+KEYRING_WEB_UID_KEY = "user_id"
+KEYRING_WEB_TOKEN_KEY = "token"
+KEYRING_WEB_REFRESH_TOKEN_KEY = "refresh_token"
+KEYRING_WEB_META_KEY = "meta_json"
 
 # 测试保护模式默认允许写入的测试知识库名称
 MVP_ALLOWED_TEST_KB_NAME = "NormSync_Test"
@@ -176,6 +185,15 @@ class SyncConfig:
     require_manual_delete_confirm: bool = True
     # 测试保护：True 时仅允许向 NormSync_Test 执行写入（正式开源版默认关闭）
     test_kb_only: bool = False
+    # IMA 独立后台静默 API 自动同步（补齐官方 OpenAPI 缺失的建目录/改名/移动/更新/删除能力，保留字段名兼容历史配置）
+    desktop_automation_enabled: bool = True
+    auto_create_folders: bool = True
+    sync_empty_folders: bool = True        # 同步创建本地空文件夹并自动清理云端空壳目录
+    auto_rename_move: bool = True
+    auto_update_content: bool = True
+    delete_policy: str = "confirm"         # "confirm"（确认后一键删）| "auto"（过宽限期自动删）| "keep_remote"（仅增不删）
+    auto_delete_remote: bool = False       # 兼容旧字段：与 delete_policy == "auto" 保持联动
+    ima_exe_path: str = ""                 # 兼容旧版配置保留字段
     # 外观与系统集成配置
     theme_mode: str = "system"             # "system" | "dark" | "light"
     accent_color: str = "blue"             # "blue" | "emerald" | "violet" | "amber" | "mono"
@@ -198,6 +216,15 @@ class SyncConfig:
         self.accent_color = normalized_accent
         self.pure_black = bool(self.pure_black)
         self.sidebar_collapsed = bool(self.sidebar_collapsed)
+        # 删除策略归一化并兼容旧版 auto_delete_remote 布尔开关
+        raw_policy = str(self.delete_policy or "").strip().lower()
+        if raw_policy not in ("confirm", "auto", "keep_remote"):
+            raw_policy = "auto" if self.auto_delete_remote else "confirm"
+        elif raw_policy == "confirm" and self.auto_delete_remote:
+            raw_policy = "auto"
+        self.delete_policy = raw_policy
+        self.auto_delete_remote = (raw_policy == "auto")
+        self.sync_empty_folders = bool(self.sync_empty_folders)
         # 兼容从字典反序列化 kb_tasks
         normalized_tasks: List[KbSyncTask] = []
         for item in self.kb_tasks:
@@ -287,6 +314,14 @@ class SyncConfig:
             delete_grace_hours=self.delete_grace_hours,
             require_manual_delete_confirm=self.require_manual_delete_confirm,
             test_kb_only=self.test_kb_only,
+            desktop_automation_enabled=self.desktop_automation_enabled,
+            auto_create_folders=self.auto_create_folders,
+            sync_empty_folders=self.sync_empty_folders,
+            auto_rename_move=self.auto_rename_move,
+            auto_update_content=self.auto_update_content,
+            delete_policy=self.delete_policy,
+            auto_delete_remote=self.auto_delete_remote,
+            ima_exe_path=self.ima_exe_path,
             theme_mode=self.theme_mode,
             accent_color=self.accent_color,
             pure_black=self.pure_black,

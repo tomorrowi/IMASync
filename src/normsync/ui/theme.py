@@ -9,8 +9,10 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import math
 import sys
-from tkinter import ttk
-from typing import Dict, List, Tuple
+from typing import TYPE_CHECKING, Dict, List, Tuple
+
+if TYPE_CHECKING:
+    from tkinter import ttk
 
 from PIL import Image, ImageDraw
 

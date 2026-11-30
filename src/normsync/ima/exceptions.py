@@ -32,3 +32,11 @@ class ImaUploadError(ImaApiError):
 
 class ImaUnsupportedFileError(ImaUploadError):
     """本地预检发现文件格式不受 IMA 支持或体积超出平台上限时抛出（不可通过重试解决）。"""
+
+
+class ImaDesktopAutomationError(ImaApiError):
+    """执行 IMA 扩展管理操作（建目录/改名/移动/删除）失败时抛出。"""
+
+
+class ImaBackendApiError(ImaDesktopAutomationError):
+    """通过 IMA 后台 API（`/cgi-bin/*`）静默执行目录或文件管理动作失败时抛出。"""

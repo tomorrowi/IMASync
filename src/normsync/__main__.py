@@ -11,7 +11,7 @@ import traceback
 from typing import List, Optional
 
 from normsync.config import default_log_file
-from normsync.ui.app import launch_app
+from normsync.ui.qt.window import launch_qt_app as launch_app
 
 
 def _ensure_project_cwd() -> None:

@@ -235,6 +235,36 @@ def scan_directories(
     return records
 
 
+def scan_local_dirs(
+    root_dirs: Sequence[Path],
+    config: ScanConfig | None = None,
+) -> List[str]:
+    """扫描所有绑定本地目录下的相对子目录路径列表（含空目录，按层级升序去重）。"""
+    cfg = config or ScanConfig()
+    found: set[str] = set()
+    for raw_root in root_dirs:
+        root = Path(raw_root)
+        if not root.is_dir():
+            continue
+        resolved = root.resolve()
+        for current_dir, dir_names, _file_names in os.walk(
+            resolved, followlinks=cfg.follow_symlinks
+        ):
+            dir_names[:] = sorted(
+                d for d in dir_names if not d.startswith(".") and not d.startswith("$")
+            )
+            for dname in dir_names:
+                sub = Path(current_dir) / dname
+                try:
+                    rel = sub.relative_to(resolved).as_posix().strip("/")
+                except ValueError:
+                    continue
+                if rel and rel != ".":
+                    found.add(rel)
+    # 按路径深度优先、同深度按字母序排列（保证父目录总在子目录前）
+    return sorted(found, key=lambda p: (p.count("/"), p.lower()))
+
+
 def collect_skipped_files(
     root_dirs: Sequence[Path],
     config: ScanConfig | None = None,

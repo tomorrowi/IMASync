@@ -13,8 +13,7 @@ dependencies = [
     "requests>=2.32.0",
     "keyring>=25.5.0",
     "watchdog>=6.0.0",
-    "customtkinter>=5.2.0",
-    "pystray>=0.19.5",
+    "PySide6>=6.8.0",
     "Pillow>=10.0.0",
 ]
 

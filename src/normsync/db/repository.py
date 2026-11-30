@@ -521,6 +521,64 @@ class SyncRepository:
                 for r in rows
             ]
 
+    def delete_folder(self, kb_id: str, rel_dir_path: str) -> bool:
+        """从 `sync_folders` 移除已删除的目录映射记录。"""
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM sync_folders WHERE ima_kb_id = ? AND rel_dir_path = ?",
+                (kb_id, rel_dir_path),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def rename_folder_prefix(self, kb_id: str, old_prefix: str, new_prefix: str) -> int:
+        """整目录改名时，将 `sync_folders` 中该目录及其所有子目录的 `rel_dir_path` 原子改写为新前缀。"""
+        old_clean = old_prefix.strip("/")
+        new_clean = new_prefix.strip("/")
+        if not old_clean or not new_clean or old_clean == new_clean:
+            return 0
+        now = utc_now_iso()
+        updated = 0
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM sync_folders WHERE ima_kb_id = ?",
+                (kb_id,),
+            ).fetchall()
+            for r in rows:
+                path = str(r["rel_dir_path"] or "")
+                if path == old_clean:
+                    target = new_clean
+                elif path.startswith(old_clean + "/"):
+                    target = new_clean + path[len(old_clean):]
+                else:
+                    continue
+                self._conn.execute(
+                    "DELETE FROM sync_folders WHERE ima_kb_id = ? AND rel_dir_path = ?",
+                    (kb_id, path),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO sync_folders (ima_kb_id, rel_dir_path, ima_folder_id, parent_folder_id, status, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(ima_kb_id, rel_dir_path) DO UPDATE SET
+                        ima_folder_id = excluded.ima_folder_id,
+                        parent_folder_id = excluded.parent_folder_id,
+                        status = excluded.status,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        kb_id,
+                        target,
+                        r["ima_folder_id"],
+                        r["parent_folder_id"],
+                        r["status"],
+                        now,
+                    ),
+                )
+                updated += 1
+            self._conn.commit()
+        return updated
+
     # ------------------------------------------------------------------
     # sync_logs 审计日志
     # ------------------------------------------------------------------

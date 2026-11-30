@@ -12,10 +12,11 @@ import hmac
 import logging
 from pathlib import Path
 import time
-from typing import Dict, Optional
+from typing import TYPE_CHECKING, Dict, Optional
 from urllib.parse import quote, unquote
 
-import requests
+if TYPE_CHECKING:
+    import requests
 
 from normsync.ima.exceptions import ImaUploadError
 from normsync.logging_utils import register_secret
@@ -115,8 +116,10 @@ def upload_file_to_cos(
     if not file_path.is_file():
         raise ImaUploadError(f"待上传文件不存在: {file_path}")
 
+    import requests as _requests
+
     owned_session = session is None
-    http = session or requests.Session()
+    http = session or _requests.Session()
     file_size = file_path.stat().st_size
 
     try:
@@ -172,7 +175,7 @@ def upload_file_to_cos(
                     headers=req_headers,
                     timeout=timeout_seconds,
                 )
-    except requests.RequestException as exc:
+    except _requests.RequestException as exc:
         raise ImaUploadError(f"COS 上传网络异常: {exc}", endpoint="COS PUT") from exc
     finally:
         if owned_session:

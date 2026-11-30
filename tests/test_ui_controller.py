@@ -16,16 +16,16 @@ from normsync.credentials import (
 from normsync.db.models import FileRecord, SyncStatus
 from normsync.system.autostart import build_autostart_command
 from normsync.system.single_instance import SingleInstanceGuard
-from normsync.ui.app import (
+from normsync.ui.qt.helpers import (
+    FILES_PAGE_SIZE,
     LOG_LEVEL_ERROR,
     LOG_LEVEL_INFO,
     LOG_LEVEL_WARN,
     NAV_TABS,
-    SCROLL_LOGICAL_PX_PER_NOTCH,
     SETTINGS_SUBTABS,
-    _classify_log_level,
-    _format_dirs_summary,
-    _format_file_size,
+    classify_log_level as _classify_log_level,
+    format_dirs_summary as _format_dirs_summary,
+    format_file_size as _format_file_size,
 )
 from normsync.ui.controller import (
     ALL_KBS_SCOPE,
@@ -405,9 +405,9 @@ def test_daily_sync_activity_heatmap_and_log_level_classification(tmp_path: Path
 
 
 def test_ima_credential_parser_local_discovery_and_settings_layout(tmp_path: Path) -> None:
-    # 1. 设置页分层子导航与滚轮加速配置
+    # 1. 设置页分层子导航与列表分页配置
     assert [k for k, _ in SETTINGS_SUBTABS] == ["general", "sync", "credentials", "logs", "about"]
-    assert SCROLL_LOGICAL_PX_PER_NOTCH >= 72
+    assert FILES_PAGE_SIZE >= 20
     assert IMA_AGENT_INTERFACE_URL == "https://ima.qq.com/agent-interface"
 
     # 2. 密钥脱敏预览

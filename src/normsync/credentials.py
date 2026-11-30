@@ -12,15 +12,17 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Mapping, Optional, Tuple
-
-import keyring
-from keyring.errors import KeyringError
+from typing import Any, Mapping, Optional, Tuple
 
 from normsync.config import (
     KEYRING_API_KEY_KEY,
     KEYRING_CLIENT_ID_KEY,
     KEYRING_SERVICE_NAME,
+    KEYRING_WEB_META_KEY,
+    KEYRING_WEB_REFRESH_TOKEN_KEY,
+    KEYRING_WEB_SESSION_SERVICE_NAME,
+    KEYRING_WEB_TOKEN_KEY,
+    KEYRING_WEB_UID_KEY,
 )
 from normsync.logging_utils import register_secret
 
@@ -71,6 +73,19 @@ class CredentialError(RuntimeError):
     """凭证缺失、格式异常或系统凭据库访问失败时抛出。"""
 
 
+_keyring_mod: Any = None
+
+
+def _get_keyring() -> Any:
+    """延迟加载 keyring，避免冷启动时扫描后端入口拖慢界面首屏（约 450ms）。"""
+    global _keyring_mod
+    if _keyring_mod is None:
+        import keyring as _kr
+
+        _keyring_mod = _kr
+    return _keyring_mod
+
+
 def _strip_bom_and_whitespace(value: str) -> str:
     """去除可能由 Windows 剪贴板/文本编辑器引入的 UTF-8 BOM 与首尾空白。"""
     return value.lstrip("\ufeff").strip()
@@ -100,9 +115,10 @@ def save_credentials(
         raise CredentialError("Client ID 和 API Key 均不能为空。")
 
     try:
-        keyring.set_password(service_name, KEYRING_CLIENT_ID_KEY, clean_client_id)
-        keyring.set_password(service_name, KEYRING_API_KEY_KEY, clean_api_key)
-    except (KeyringError, Exception) as exc:
+        kr = _get_keyring()
+        kr.set_password(service_name, KEYRING_CLIENT_ID_KEY, clean_client_id)
+        kr.set_password(service_name, KEYRING_API_KEY_KEY, clean_api_key)
+    except Exception as exc:
         raise CredentialError(f"无法写入 Windows 凭据管理器: {exc}") from exc
 
     register_secret(clean_client_id)
@@ -112,9 +128,10 @@ def save_credentials(
 def load_credentials(service_name: str = KEYRING_SERVICE_NAME) -> ImaCredentials:
     """从 Windows 凭据管理器加载凭证；若缺失则给出明确提示。"""
     try:
-        client_id: Optional[str] = keyring.get_password(service_name, KEYRING_CLIENT_ID_KEY)
-        api_key: Optional[str] = keyring.get_password(service_name, KEYRING_API_KEY_KEY)
-    except (KeyringError, Exception) as exc:
+        kr = _get_keyring()
+        client_id: Optional[str] = kr.get_password(service_name, KEYRING_CLIENT_ID_KEY)
+        api_key: Optional[str] = kr.get_password(service_name, KEYRING_API_KEY_KEY)
+    except Exception as exc:
         raise CredentialError(f"无法读取 Windows 凭据管理器: {exc}") from exc
 
     if not client_id or not api_key:
@@ -132,8 +149,9 @@ def load_credentials(service_name: str = KEYRING_SERVICE_NAME) -> ImaCredentials
 def get_credential_status(service_name: str = KEYRING_SERVICE_NAME) -> CredentialStatus:
     """安全查询本机是否已配置 IMA OpenAPI 凭证，仅返回脱敏摘要。"""
     try:
-        client_id = keyring.get_password(service_name, KEYRING_CLIENT_ID_KEY) or ""
-        api_key = keyring.get_password(service_name, KEYRING_API_KEY_KEY) or ""
+        kr = _get_keyring()
+        client_id = kr.get_password(service_name, KEYRING_CLIENT_ID_KEY) or ""
+        api_key = kr.get_password(service_name, KEYRING_API_KEY_KEY) or ""
     except Exception:
         return CredentialStatus(configured=False)
 
@@ -152,12 +170,13 @@ def get_credential_status(service_name: str = KEYRING_SERVICE_NAME) -> Credentia
 
 def delete_credentials(service_name: str = KEYRING_SERVICE_NAME) -> None:
     """清除本机 Windows 凭据管理器中保存的 IMA Sync 凭证。"""
+    kr = _get_keyring()
     for key in (KEYRING_CLIENT_ID_KEY, KEYRING_API_KEY_KEY):
         try:
-            keyring.delete_password(service_name, key)
-        except keyring.errors.PasswordDeleteError:
+            kr.delete_password(service_name, key)
+        except kr.errors.PasswordDeleteError:
             pass
-        except (KeyringError, Exception) as exc:
+        except Exception as exc:
             raise CredentialError(f"清除凭据失败: {exc}") from exc
 
 
@@ -349,3 +368,325 @@ def prompt_and_save_credentials(service_name: str = KEYRING_SERVICE_NAME) -> Non
     api_key = getpass.getpass("IMA API Key: ")
     save_credentials(client_id, api_key, service_name=service_name)
     print(f"凭证已安全保存至本机 Windows 凭据管理器（服务名：{service_name}）。")
+
+
+# ======================================================================
+# 独立静默后台 API 会话凭证（IMA Web Session，加密存于 Windows Credential Manager）
+# ======================================================================
+_KEYRING_CHUNK_CHARS = 900  # 远低于 Windows CRED_MAX_CREDENTIAL_BLOB_SIZE (2560 bytes UTF-16LE)
+
+
+def _set_chunked_secret(service_name: str, base_key: str, value: str) -> None:
+    """支持超长令牌自动分片写入 Windows 凭据管理器，彻底规避 2560 字节单条目上限。"""
+    kr = _get_keyring()
+    _delete_chunked_secret(service_name, base_key)
+    if not value:
+        return
+    if len(value) <= _KEYRING_CHUNK_CHARS:
+        kr.set_password(service_name, base_key, value)
+        return
+    chunks = [value[i : i + _KEYRING_CHUNK_CHARS] for i in range(0, len(value), _KEYRING_CHUNK_CHARS)]
+    kr.set_password(service_name, base_key, f"__CHUNKED__:{len(chunks)}")
+    for idx, part in enumerate(chunks):
+        kr.set_password(service_name, f"{base_key}#{idx}", part)
+
+
+def _get_chunked_secret(service_name: str, base_key: str) -> str:
+    kr = _get_keyring()
+    head = kr.get_password(service_name, base_key)
+    if not head:
+        return ""
+    if not head.startswith("__CHUNKED__:"):
+        return head
+    try:
+        count = int(head.split(":", 1)[1])
+    except ValueError:
+        return ""
+    parts = []
+    for idx in range(count):
+        part = kr.get_password(service_name, f"{base_key}#{idx}")
+        if part is None:
+            return ""
+        parts.append(part)
+    return "".join(parts)
+
+
+def _delete_chunked_secret(service_name: str, base_key: str) -> None:
+    kr = _get_keyring()
+    head = None
+    try:
+        head = kr.get_password(service_name, base_key)
+    except Exception:
+        pass
+    try:
+        kr.delete_password(service_name, base_key)
+    except Exception:
+        pass
+    max_parts = 8
+    if head and head.startswith("__CHUNKED__:"):
+        try:
+            max_parts = max(max_parts, int(head.split(":", 1)[1]))
+        except ValueError:
+            pass
+    for idx in range(max_parts):
+        try:
+            kr.delete_password(service_name, f"{base_key}#{idx}")
+        except Exception:
+            pass
+
+
+@dataclass(frozen=True)
+class ImaWebSession:
+    """IMA 独立静默后台 API 授权会话（绝不明文写入配置文件或日志）。"""
+
+    user_id: str
+    token: str
+    refresh_token: str = ""
+    id_type: int = 2
+    token_type: int = 0
+    guid: str = ""
+    q36: str = ""
+    nick_name: str = ""
+    extra_cookies: Optional[Mapping[str, str]] = None
+
+    def __post_init__(self) -> None:
+        register_secret(self.user_id)
+        register_secret(self.token)
+        if self.refresh_token:
+            register_secret(self.refresh_token)
+
+    def __repr__(self) -> str:
+        return f"ImaWebSession(user_id={self.masked_uid!r}, token='***REDACTED***')"
+
+    @property
+    def masked_uid(self) -> str:
+        return mask_secret(self.user_id)
+
+    def with_updated_tokens(self, *, token: str, refresh_token: Optional[str] = None) -> "ImaWebSession":
+        return ImaWebSession(
+            user_id=self.user_id,
+            token=_strip_bom_and_whitespace(token),
+            refresh_token=_strip_bom_and_whitespace(refresh_token if refresh_token is not None else self.refresh_token),
+            id_type=self.id_type,
+            token_type=self.token_type,
+            guid=self.guid,
+            q36=self.q36,
+            nick_name=self.nick_name,
+            extra_cookies=dict(self.extra_cookies) if self.extra_cookies else None,
+        )
+
+    @classmethod
+    def from_account_info_dict(cls, info: Mapping[str, Any]) -> "ImaWebSession":
+        """从 IMA 前端 `accountInfo` 对象构造会话。"""
+        data: Mapping[str, Any] = info
+        if "value" in info and isinstance(info["value"], Mapping):
+            data = info["value"]
+        uid = _strip_bom_and_whitespace(str(data.get("userId") or data.get("user_id") or data.get("IMA-UID") or ""))
+        tok = _strip_bom_and_whitespace(str(data.get("token") or data.get("IMA-TOKEN") or ""))
+        rtok = _strip_bom_and_whitespace(
+            str(data.get("refreshToken") or data.get("refresh_token") or data.get("IMA-REFRESH-TOKEN") or "")
+        )
+        if not uid or not tok:
+            raise CredentialError("解析 IMA 授权信息失败：缺少有效的 userId 或 token。")
+
+        def _safe_int(val: Any, default: int) -> int:
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                return default
+
+        nick = _strip_bom_and_whitespace(
+            str(data.get("customNickName") or data.get("nickName") or data.get("nickname") or "")
+        )
+        guid = _strip_bom_and_whitespace(str(data.get("guid") or data.get("IMA-GUID") or ""))
+        q36 = _strip_bom_and_whitespace(str(data.get("q36") or data.get("IMA-Q36") or ""))
+        return cls(
+            user_id=uid,
+            token=tok,
+            refresh_token=rtok,
+            id_type=_safe_int(data.get("idType", data.get("id_type", data.get("UID-TYPE"))), 2),
+            token_type=_safe_int(data.get("tokenType", data.get("token_type", data.get("TOKEN-TYPE"))), 0),
+            guid=guid,
+            q36=q36,
+            nick_name=nick,
+        )
+
+
+@dataclass(frozen=True)
+class WebSessionStatus:
+    """后台静默 API 授权会话的脱敏状态快照。"""
+
+    configured: bool
+    user_id_masked: str = ""
+    nick_name: str = ""
+    has_refresh_token: bool = False
+
+
+def save_web_session(
+    session: ImaWebSession,
+    service_name: str = KEYRING_WEB_SESSION_SERVICE_NAME,
+) -> None:
+    """将 IMA 后台 API 会话安全分片加密写入 Windows 凭据管理器。"""
+    if not session.user_id or not session.token:
+        raise CredentialError("IMA 后台会话的 user_id 与 token 不能为空。")
+    meta = {
+        "id_type": session.id_type,
+        "token_type": session.token_type,
+        "guid": session.guid,
+        "q36": session.q36,
+        "nick_name": session.nick_name,
+        "extra_cookies": dict(session.extra_cookies) if session.extra_cookies else {},
+    }
+    try:
+        _set_chunked_secret(service_name, KEYRING_WEB_UID_KEY, session.user_id)
+        _set_chunked_secret(service_name, KEYRING_WEB_TOKEN_KEY, session.token)
+        _set_chunked_secret(service_name, KEYRING_WEB_REFRESH_TOKEN_KEY, session.refresh_token)
+        _set_chunked_secret(service_name, KEYRING_WEB_META_KEY, json.dumps(meta, ensure_ascii=False))
+    except Exception as exc:
+        raise CredentialError(f"无法将后台授权会话写入 Windows 凭据管理器: {exc}") from exc
+
+    register_secret(session.user_id)
+    register_secret(session.token)
+    if session.refresh_token:
+        register_secret(session.refresh_token)
+
+
+def load_web_session(service_name: str = KEYRING_WEB_SESSION_SERVICE_NAME) -> ImaWebSession:
+    """从 Windows 凭据管理器加载独立后台 API 授权会话。"""
+    try:
+        uid = _strip_bom_and_whitespace(_get_chunked_secret(service_name, KEYRING_WEB_UID_KEY))
+        tok = _strip_bom_and_whitespace(_get_chunked_secret(service_name, KEYRING_WEB_TOKEN_KEY))
+        rtok = _strip_bom_and_whitespace(_get_chunked_secret(service_name, KEYRING_WEB_REFRESH_TOKEN_KEY))
+        meta_raw = _get_chunked_secret(service_name, KEYRING_WEB_META_KEY)
+    except Exception as exc:
+        raise CredentialError(f"无法读取 Windows 凭据管理器中的后台会话: {exc}") from exc
+
+    if not uid or not tok:
+        raise CredentialError(
+            "尚未配置 IMA 后台静默 API 授权会话。"
+            "请前往「设置 → 同步与安全」点击「扫码登录授权」（仅需扫码一次，后续全程静默运行）。"
+        )
+
+    meta: dict = {}
+    if meta_raw:
+        try:
+            parsed = json.loads(meta_raw)
+            if isinstance(parsed, dict):
+                meta = parsed
+        except ValueError:
+            pass
+
+    extra = meta.get("extra_cookies")
+    return ImaWebSession(
+        user_id=uid,
+        token=tok,
+        refresh_token=rtok,
+        id_type=int(meta.get("id_type", 2)),
+        token_type=int(meta.get("token_type", 0)),
+        guid=str(meta.get("guid") or ""),
+        q36=str(meta.get("q36") or ""),
+        nick_name=str(meta.get("nick_name") or ""),
+        extra_cookies=extra if isinstance(extra, dict) else None,
+    )
+
+
+def get_web_session_status(service_name: str = KEYRING_WEB_SESSION_SERVICE_NAME) -> WebSessionStatus:
+    """安全查询本机是否已配置 IMA 后台静默 API 会话（仅返回脱敏摘要）。"""
+    try:
+        sess = load_web_session(service_name=service_name)
+    except Exception:
+        return WebSessionStatus(configured=False)
+    return WebSessionStatus(
+        configured=True,
+        user_id_masked=sess.masked_uid,
+        nick_name=sess.nick_name,
+        has_refresh_token=bool(sess.refresh_token),
+    )
+
+
+def delete_web_session(service_name: str = KEYRING_WEB_SESSION_SERVICE_NAME) -> None:
+    """清除本机 Windows 凭据管理器中保存的 IMA 后台 API 会话。"""
+    for k in (KEYRING_WEB_UID_KEY, KEYRING_WEB_TOKEN_KEY, KEYRING_WEB_REFRESH_TOKEN_KEY, KEYRING_WEB_META_KEY):
+        _delete_chunked_secret(service_name, k)
+
+
+def parse_web_session_text(raw: str) -> ImaWebSession:
+    """从剪贴板文本智能解析 IMA 后台 API 会话（兼容 JSON / `x-ima-cookie` / cURL / Fetch / 键值对）。"""
+    text = _strip_bom_and_whitespace(raw or "")
+    if not text:
+        raise CredentialError("剪贴板内容为空，未检测到 IMA 会话信息。")
+
+    # 1. JSON 对象（例如 localStorage 中的 ima-universal-local-storage-accountInfo）
+    if text.startswith("{") and text.endswith("}"):
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict):
+                if any(k in obj for k in ("userId", "user_id", "IMA-UID", "value")):
+                    return ImaWebSession.from_account_info_dict(obj)
+                if "x-ima-cookie" in obj and isinstance(obj["x-ima-cookie"], str):
+                    text = obj["x-ima-cookie"]
+        except ValueError:
+            pass
+
+    # 2. 提取 `x-ima-cookie` 或分号分隔的 `IMA-UID=...; IMA-TOKEN=...` 串（兼容 cURL / Fetch / Request Headers）
+    cookie_candidates: list[str] = []
+    for m in re.finditer(r"x-ima-cookie\s*[:=]\s*['\"]?([^\r\n'\"]+)", text, flags=re.IGNORECASE):
+        cookie_candidates.append(m.group(1).strip())
+    if "IMA-TOKEN=" in text or "IMA-UID=" in text:
+        cookie_candidates.append(text)
+
+    reserved_keys = {
+        "IMA-UID",
+        "IMA-TOKEN",
+        "IMA-REFRESH-TOKEN",
+        "UID-TYPE",
+        "TOKEN-TYPE",
+        "IMA-GUID",
+        "IMA-Q36",
+        "PLATFORM",
+        "CLIENT-TYPE",
+        "WEB-VERSION",
+    }
+
+    for cand in cookie_candidates:
+        pairs: dict[str, str] = {}
+        for seg in re.split(r"[;\r\n]+", cand):
+            seg = seg.strip().strip("'\"`,\\")
+            if "=" not in seg:
+                continue
+            k, v = seg.split("=", 1)
+            ck = k.strip()
+            cv = _clean_token(v)
+            if ck and cv:
+                pairs[ck] = cv
+        uid = pairs.get("IMA-UID", "")
+        tok = pairs.get("IMA-TOKEN", "")
+        if uid and tok:
+            rtok = pairs.get("IMA-REFRESH-TOKEN", "")
+            extra = {
+                k: v
+                for k, v in pairs.items()
+                if k not in reserved_keys and re.fullmatch(r"[A-Za-z0-9_\-]+", k)
+            }
+
+            def _to_int(s: str, d: int) -> int:
+                try:
+                    return int(s)
+                except ValueError:
+                    return d
+
+            return ImaWebSession(
+                user_id=uid,
+                token=tok,
+                refresh_token=rtok,
+                id_type=_to_int(pairs.get("UID-TYPE", ""), 2),
+                token_type=_to_int(pairs.get("TOKEN-TYPE", ""), 0),
+                guid=pairs.get("IMA-GUID", ""),
+                q36=pairs.get("IMA-Q36", ""),
+                extra_cookies=extra or None,
+            )
+
+    raise CredentialError(
+        "未能从文本中识别出有效的 IMA 会话（需包含 `IMA-UID` 与 `IMA-TOKEN`，或 `accountInfo` JSON）。"
+        "推荐直接点击「扫码登录授权」一键自动完成配置。"
+    )

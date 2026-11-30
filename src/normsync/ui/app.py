@@ -31,6 +31,7 @@ from normsync.credentials import parse_credentials_text
 from normsync.db.models import FileRecord, SyncStatus
 from normsync.logging_utils import setup_logging
 from normsync.system.autostart import is_autostart_enabled, set_autostart_enabled
+from normsync.system.shell import reveal_path_in_explorer
 from normsync.system.single_instance import SingleInstanceGuard
 from normsync.ui.controller import (
     ALL_KBS_SCOPE,
@@ -68,14 +69,14 @@ logger = logging.getLogger("normsync.ui.app")
 
 STATUS_LABELS: Dict[SyncStatus, str] = {
     SyncStatus.NEW_PENDING: "等待上传",
-    SyncStatus.CONTENT_CHANGED: "内容已改（需手动更新）",
-    SyncStatus.RENAMED: "已改名（需手动同步）",
-    SyncStatus.MOVED: "已移动（需手动同步）",
-    SyncStatus.DELETE_CANDIDATE: "本地已删（待确认）",
-    SyncStatus.SYNCING: "上传中",
+    SyncStatus.CONTENT_CHANGED: "内容已改（待覆盖更新）",
+    SyncStatus.RENAMED: "已改名（待同步）",
+    SyncStatus.MOVED: "已移动（待同步）",
+    SyncStatus.DELETE_CANDIDATE: "待确认删除",
+    SyncStatus.SYNCING: "同步中",
     SyncStatus.SYNCED: "已同步",
-    SyncStatus.FAILED: "上传失败",
-    SyncStatus.MANUAL_REQUIRED: "需手动处理",
+    SyncStatus.FAILED: "同步失败",
+    SyncStatus.MANUAL_REQUIRED: "待处理",
     SyncStatus.IGNORED: "已忽略",
     SyncStatus.DELETED: "已删除",
 }
@@ -898,6 +899,8 @@ class NormSyncApp:
         _set_windows_app_user_model_id()
 
         self._root = ctk.CTk()
+        # 先隐藏窗口，待首屏（侧栏 + 当前激活页）完成构建后再一次性呈现，避免出现空白/卡顿窗口
+        self._root.withdraw()
         self._root.title("IMA Sync")
         self._root.geometry("1080x780")
         self._root.minsize(720, 600)
@@ -906,7 +909,6 @@ class NormSyncApp:
         self._root.bind("<Unmap>", self._on_window_unmap)
         self._root.bind("<Configure>", self._on_root_configure, add=True)
         self._apply_app_icons()
-        _apply_windows_titlebar_theme(self._root, dark=(self._palette.mode == "dark"))
 
         self._ttk_style = ttk.Style(self._root)
         apply_treeview_style(self._ttk_style, self._palette, dpi_scale=self._get_dpi_scale())
@@ -937,8 +939,15 @@ class NormSyncApp:
         self._sidebar_toggle_icons: Dict[str, ctk.CTkImage] = {}
         self._sidebar_tooltip_win: Optional[tk.Toplevel] = None
         self._tab_frames: Dict[str, ctk.CTkFrame] = {}
+        self._tab_builders: Dict[str, Callable[[tk.Misc], ctk.CTkFrame]] = {}
         self._nav_buttons: Dict[str, ctk.CTkButton] = {}
         self._overview_kpi_tiles: List[ctk.CTkFrame] = []
+        self._hero_card: Optional[ctk.CTkFrame] = None
+        self._hero_status_badge: Optional[ctk.CTkFrame] = None
+        self._hero_status_lbl: Optional[ctk.CTkLabel] = None
+        self._primary_btn: Optional[ctk.CTkLabel] = None
+        self._overview_hero_visual_fp: Any = None
+        self._settings_subtab_host: Optional[ctk.CTkFrame] = None
         self._nav_icons: Dict[str, Tuple[ctk.CTkImage, ctk.CTkImage]] = {}
         self._toolbar_icons: Dict[str, ctk.CTkImage] = {}
         self._refresh_spin_frames_18: List[ctk.CTkImage] = []
@@ -1011,7 +1020,16 @@ class NormSyncApp:
         self._files_bulk_bar: Optional[ctk.CTkFrame] = None
 
         self._build_shell()
-        self._refresh_all()
+
+        if self._start_minimized and self._enable_tray:
+            # 启动即最小化到托盘时保持隐藏，避免主窗口闪烁
+            pass
+        else:
+            _apply_windows_titlebar_theme(self._root, dark=(self._palette.mode == "dark"))
+            self._root.deiconify()
+
+        # 首屏呈现后在后台线程异步预热各目录的不支持/压缩包统计，避免启动时同步扫盘卡顿
+        self._root.after(150, self._warmup_skipped_counts_async)
 
         if self._enable_tray:
             self._tray = SystemTrayManager(
@@ -1034,9 +1052,6 @@ class NormSyncApp:
             and self._controller.get_dashboard_snapshot(ALL_KBS_SCOPE).is_initialized
         ):
             self._root.after(800, self._on_start_all)
-
-        if self._start_minimized and self._enable_tray:
-            self._root.after(100, self._hide_to_tray)
 
         self._schedule_auto_refresh()
 
@@ -1094,9 +1109,22 @@ class NormSyncApp:
         self._kb_detail_log_level_btns = {}
         self._kb_detail_logs_fp = None
         self._settings_scroll = None
+        self._settings_subtab_host = None
         self._settings_subtab_btns = {}
         self._settings_subtab_frames = {}
         self._settings_subtab_scrolls = {}
+        self._close_action_seg = None
+        self._theme_seg = None
+        self._hero_card = None
+        self._hero_status_badge = None
+        self._hero_status_lbl = None
+        self._primary_btn = None
+        self._overview_channels_host = None
+        self._overview_bento = None
+        self._alert_banner = None
+        self._overview_hero_visual_fp = None
+        self._kb_manage_host = None
+        self._kb_detail_host = None
         self._settings_log_kb_btn = None
         self._settings_log_level_btns = {}
         self._settings_logs_host = None
@@ -1124,15 +1152,11 @@ class NormSyncApp:
         self._toggle_switch_icons = self._build_toggle_switch_icons()
         self._nav_icons = self._build_nav_icons()
         self._toolbar_icons = self._build_toolbar_icons()
-        self._swatch_icons = self._build_swatch_icons()
+        # 主题强调色色块与旋转动画帧改为按需生成，降低首屏初始化耗时
+        self._swatch_icons = {}
         self._popup_menu_icons = {}
-        spin_pils = render_refresh_spin_frames(color_hex=self._palette.accent, size_px=36, steps=12)
-        self._refresh_spin_frames_18 = [
-            ctk.CTkImage(light_image=im, dark_image=im, size=(18, 18)) for im in spin_pils
-        ]
-        self._refresh_spin_frames_15 = [
-            ctk.CTkImage(light_image=im, dark_image=im, size=(15, 15)) for im in spin_pils
-        ]
+        self._refresh_spin_frames_18 = []
+        self._refresh_spin_frames_15 = []
         hero_ref_pil = render_toolbar_icon(kind="refresh", color_hex=self._palette.text_muted, size_px=32)
         hero_ref_hov_pil = render_toolbar_icon(kind="refresh", color_hex=self._palette.text_primary, size_px=32)
         self._hero_refresh_icon = ctk.CTkImage(light_image=hero_ref_pil, dark_image=hero_ref_pil, size=(15, 15))
@@ -1155,7 +1179,8 @@ class NormSyncApp:
         t = DesignTokens
         self._root.configure(fg_color=p.bg)
         apply_treeview_style(self._ttk_style, p, dpi_scale=self._get_dpi_scale())
-        _apply_windows_titlebar_theme(self._root, dark=(p.mode == "dark"))
+        if self._root.winfo_viewable():
+            _apply_windows_titlebar_theme(self._root, dark=(p.mode == "dark"))
 
         self._shell = ctk.CTkFrame(self._root, fg_color=p.bg)
         self._shell.pack(fill=tk.BOTH, expand=True)
@@ -1265,12 +1290,14 @@ class NormSyncApp:
         self._tab_container = ctk.CTkFrame(self._content_host, fg_color="transparent")
         self._tab_container.pack(fill=tk.BOTH, expand=True)
 
-        self._tab_frames = {
-            "概览": self._build_overview_tab(self._tab_container),
-            "知识库": self._build_kbs_tab(self._tab_container),
-            "知识库详情": self._build_kb_detail_tab(self._tab_container),
-            "同步": self._build_files_tab(self._tab_container),
-            "设置": self._build_settings_tab(self._tab_container),
+        # 按需懒加载各页面：启动与主题切换时仅构建当前激活页，彻底避免首屏一次性创建上千个隐藏控件
+        self._tab_frames = {}
+        self._tab_builders = {
+            "概览": self._build_overview_tab,
+            "知识库": self._build_kbs_tab,
+            "知识库详情": self._build_kb_detail_tab,
+            "同步": self._build_files_tab,
+            "设置": self._build_settings_tab,
         }
         self._switch_tab(self._active_tab)
 
@@ -1404,12 +1431,24 @@ class NormSyncApp:
                 image=(icon_pair[0] if is_active else icon_pair[1]) if icon_pair else None,
             )
 
+    def _ensure_tab_built(self, tab_name: str) -> Optional[ctk.CTkFrame]:
+        """按需构建指定顶层标签页，已构建则直接复用。"""
+        if tab_name in self._tab_frames:
+            return self._tab_frames[tab_name]
+        builder = self._tab_builders.get(tab_name)
+        if builder is None or self._tab_container is None:
+            return None
+        frame = builder(self._tab_container)
+        self._tab_frames[tab_name] = frame
+        return frame
+
     def _switch_tab(self, tab_name: str) -> None:
         self._hide_sidebar_tooltip()
         if tab_name == "文件":
             tab_name = "同步"
-        if tab_name not in self._tab_frames:
+        if tab_name not in self._tab_builders:
             tab_name = "概览"
+        self._ensure_tab_built(tab_name)
         self._active_tab = tab_name
         for name, frame in self._tab_frames.items():
             if name == tab_name:
@@ -1417,11 +1456,20 @@ class NormSyncApp:
             else:
                 frame.pack_forget()
         self._update_sidebar_styles()
-        if tab_name == "设置":
-            self._refresh_credentials_card()
-            sc = self._settings_subtab_scrolls.get(self._settings_subtab)
-            if sc is not None:
-                sc.after(30, sc.refresh_scrollbar_state)
+        if tab_name == "概览":
+            self._refresh_overview_tab()
+        elif tab_name == "知识库":
+            tasks = self._controller.list_kb_tasks()
+            enabled_cnt = sum(1 for t in tasks if t.enabled)
+            self._kbs_count_var.set(f"{enabled_cnt}/{len(tasks)} 已启用" if tasks else "")
+            self._rebuild_kbs_page()
+        elif tab_name == "知识库详情":
+            self._rebuild_kb_detail()
+        elif tab_name == "同步":
+            self._sync_filter_menus()
+            self._refresh_files_view()
+        elif tab_name == "设置":
+            self._switch_settings_subtab(self._settings_subtab)
 
     # ------------------------------------------------------------------
     # 可折叠侧边栏（172px ↔ 64px）与桌面半屏 2 档轻量自适应布局
@@ -2179,6 +2227,7 @@ class NormSyncApp:
         self._kb_detail_files_fp = None
         self._kb_detail_log_level = LOG_LEVEL_ALL
         self._kb_detail_logs_fp = None
+        self._ensure_tab_built("知识库详情")
         self._rebuild_kb_detail(force=True)
         self._switch_tab("知识库详情")
 
@@ -2186,11 +2235,24 @@ class NormSyncApp:
         target = self._kb_detail_return_tab if self._kb_detail_return_tab in ("概览", "知识库") else "知识库"
         self._switch_tab(target)
 
+    def _warmup_skipped_counts_async(self, kb_ids: Optional[Sequence[str]] = None) -> None:
+        if self._quitting:
+            return
+
+        def _notify() -> None:
+            if not self._quitting:
+                try:
+                    self._root.after(0, self._refresh_all)
+                except Exception:
+                    pass
+
+        self._controller.trigger_async_skipped_scan(kb_ids, on_done=_notify)
+
     def _compute_overview_channels_fingerprint(self) -> Tuple[Any, ...]:
         items = []
         for task in self._controller.list_kb_tasks():
             state, reason = self._controller.get_kb_runtime_state(task.ima_kb_id)
-            counts = self._controller.get_file_filter_counts(task.ima_kb_id)
+            counts = self._controller.get_file_filter_counts(task.ima_kb_id, allow_sync_scan=False)
             last_sync = self._controller.repo.get_kb_last_sync(task.ima_kb_id)
             items.append(
                 (
@@ -2356,7 +2418,7 @@ class NormSyncApp:
         click_targets.append(dirs_lbl)
 
         # 第 3 行：可点击统计胶囊（与同步页统一口径：保留「已同步」常驻，其余状态仅在数量 > 0 时按需展示）
-        counts = self._controller.get_file_filter_counts(task.ima_kb_id)
+        counts = self._controller.get_file_filter_counts(task.ima_kb_id, allow_sync_scan=False)
         chips_row = ctk.CTkFrame(inner, fg_color="transparent", cursor="hand2")
         chips_row.pack(fill=tk.X)
         click_targets.append(chips_row)
@@ -3306,7 +3368,8 @@ class NormSyncApp:
             return
 
         kb_id = self._detail_kb_id
-        counts = self._controller.get_file_filter_counts(kb_id)
+        counts = self._controller.get_file_filter_counts(kb_id, allow_sync_scan=False)
+        self._warmup_skipped_counts_async([kb_id])
         self._kb_detail_visible_filter_order = self._sync_filter_pill_bar(
             self._kb_detail_filter_btns,
             self._kb_detail_visible_filter_order,
@@ -3325,7 +3388,7 @@ class NormSyncApp:
         p = self._palette
 
         if self._kb_detail_file_filter == FILE_FILTER_UNSUPPORTED:
-            items = self._controller.list_unsupported_items(kb_id)
+            items = self._controller.list_unsupported_items(kb_id, allow_sync_scan=False)
             total_cnt = len(items)
             visible_items = items[: self._kb_detail_files_limit]
             fp = (
@@ -3533,6 +3596,7 @@ class NormSyncApp:
             and self._detail_kb_id
             and self._controller.config.get_task(self._detail_kb_id) is not None
         ):
+            self._ensure_tab_built("知识库详情")
             self._rebuild_kb_detail(force=True)
             self._switch_tab("知识库详情")
         elif self._files_return_tab == "知识库":
@@ -3751,15 +3815,50 @@ class NormSyncApp:
         ).pack(side=tk.LEFT, padx=(0, 12))
 
         uids = [r.file_uid for r in records]
-        has_delete_cand = any(r.sync_status == SyncStatus.DELETE_CANDIDATE for r in records)
+        del_uids = [r.file_uid for r in records if r.sync_status == SyncStatus.DELETE_CANDIDATE]
+        resolvable_uids = [
+            r.file_uid for r in records if r.sync_status in (SyncStatus.MANUAL_REQUIRED, SyncStatus.FAILED)
+        ]
+        has_delete_cand = bool(del_uids)
         has_ignorable = any(r.sync_status != SyncStatus.IGNORED for r in records)
         has_ignored = any(r.sync_status == SyncStatus.IGNORED for r in records)
 
+        if resolvable_uids:
+            lbl = "立即自动同步" if len(resolvable_uids) == 1 else f"批量自动同步 ({len(resolvable_uids)})"
+            ctk.CTkButton(
+                bar_in,
+                text=lbl,
+                width=98 if len(resolvable_uids) == 1 else 124,
+                height=26,
+                corner_radius=7,
+                fg_color=p.cta_bg,
+                hover_color=p.cta_hover,
+                text_color=p.cta_fg,
+                font=DesignTokens.FONT_CAPTION,
+                cursor="hand2",
+                command=lambda us=list(resolvable_uids): self._auto_resolve_uids(us),
+            ).pack(side=tk.LEFT, padx=(0, 6))
         if has_delete_cand:
+            del_lbl = "删除云端" if len(del_uids) == 1 else f"批量删除云端 ({len(del_uids)})"
+            ctk.CTkButton(
+                bar_in,
+                text=del_lbl,
+                width=74 if len(del_uids) == 1 else 116,
+                height=26,
+                corner_radius=7,
+                fg_color=p.btn_bg,
+                hover_color=p.btn_hover,
+                text_color=p.accent_red,
+                border_width=1,
+                border_color=p.btn_border,
+                font=DesignTokens.FONT_CAPTION,
+                cursor="hand2",
+                command=lambda us=list(del_uids): self._execute_delete_uids(us),
+            ).pack(side=tk.LEFT, padx=(0, 6))
             self._row_action_btn(
                 bar_in,
                 "保留云端",
-                lambda us=list(uids): self._cancel_delete_uids(us),
+                lambda us=list(del_uids): self._cancel_delete_uids(us),
             ).pack(side=tk.LEFT, padx=(0, 6))
         if has_ignorable:
             lbl = "忽略" if len(records) == 1 else f"批量忽略 ({len(records)})"
@@ -3858,8 +3957,12 @@ class NormSyncApp:
             return
 
         uids = [r.file_uid for r in records]
+        del_uids = [r.file_uid for r in records if r.sync_status == SyncStatus.DELETE_CANDIDATE]
+        resolvable_uids = [
+            r.file_uid for r in records if r.sync_status in (SyncStatus.MANUAL_REQUIRED, SyncStatus.FAILED)
+        ]
         count = len(records)
-        has_delete_cand = any(r.sync_status == SyncStatus.DELETE_CANDIDATE for r in records)
+        has_delete_cand = bool(del_uids)
         has_ignorable = any(r.sync_status != SyncStatus.IGNORED for r in records)
         has_ignored = any(r.sync_status == SyncStatus.IGNORED for r in records)
 
@@ -3869,8 +3972,13 @@ class NormSyncApp:
             items.append(("打开文件", lambda r=records[0]: self._open_local_file(r), False, False, "file", False))
             items.append(("打开所在文件夹", lambda r=records[0]: self._open_file_folder(r), False, False, "folder_open", False))
             items.append(None)
+        if resolvable_uids:
+            r_lbl = "立即自动同步（含冲突覆盖）" if len(resolvable_uids) == 1 else f"批量自动同步 ({len(resolvable_uids)} 个)"
+            items.append((r_lbl, lambda us=list(resolvable_uids): self._auto_resolve_uids(us), False, False, "refresh", False))
         if has_delete_cand:
-            items.append(("取消删除提醒（保留云端）", lambda us=uids: self._cancel_delete_uids(us), False, False, "align", False))
+            d_lbl = "立即删除 IMA 云端文件" if len(del_uids) == 1 else f"批量删除 IMA 云端文件 ({len(del_uids)} 个)"
+            items.append((d_lbl, lambda us=list(del_uids): self._execute_delete_uids(us), True, False, "trash", False))
+            items.append(("取消删除提醒（保留云端）", lambda us=list(del_uids): self._cancel_delete_uids(us), False, False, "align", False))
         if has_ignorable:
             lbl = "忽略此文件（不再同步）" if count == 1 else f"忽略选中的 {count} 个文件"
             items.append((lbl, lambda us=uids: self._ignore_uids(us), False, False, "eye_off", False))
@@ -3918,6 +4026,8 @@ class NormSyncApp:
             on_ignore=lambda uid: self._ignore_uids([uid]),
             on_unignore=lambda uid: self._unignore_uids([uid]),
             on_cancel_delete=lambda uid: self._cancel_delete_uids([uid]),
+            on_execute_delete=lambda uid: self._execute_delete_uids([uid]),
+            on_auto_resolve=lambda uid: self._auto_resolve_uids([uid]),
             on_close=self._on_file_detail_closed,
         )
 
@@ -3934,9 +4044,10 @@ class NormSyncApp:
             self._file_detail_dialog = None
 
         p = self._palette
-        abs_path = Path(str(item.get("abs_path") or ""))
+        abs_path_raw = str(item.get("abs_path") or "").strip()
+        abs_path = Path(abs_path_raw) if abs_path_raw else None
         rel_path = str(item.get("rel_path") or "")
-        file_name = str(item.get("file_name") or abs_path.name or rel_path)
+        file_name = str(item.get("file_name") or (abs_path.name if abs_path else "") or rel_path)
         is_archive = item.get("kind") == "archive"
         ext = str(item.get("extension") or "").lower()
         if is_archive:
@@ -3948,16 +4059,17 @@ class NormSyncApp:
 
         mtime_ns = 0
         fsize = int(item.get("file_size") or 0)
-        try:
-            st = abs_path.stat()
-            mtime_ns = st.st_mtime_ns
-            fsize = st.st_size
-        except OSError:
-            pass
+        if abs_path is not None:
+            try:
+                st = abs_path.stat()
+                mtime_ns = st.st_mtime_ns
+                fsize = st.st_size
+            except OSError:
+                pass
 
         pseudo_rec = FileRecord(
-            file_uid=f"unsupported:{abs_path}",
-            local_abs_path=str(abs_path),
+            file_uid=f"unsupported:{abs_path_raw}",
+            local_abs_path=abs_path_raw,
             rel_path=rel_path,
             rel_dir="",
             file_name=file_name,
@@ -3989,20 +4101,21 @@ class NormSyncApp:
             on_close=self._on_file_detail_closed,
         )
 
-    def _open_local_path_folder(self, target: Path) -> None:
+    def _open_local_path_folder(self, target: Path | str) -> None:
+        raw = str(target).strip() if target is not None else ""
         try:
-            if target.is_file():
-                subprocess.Popen(["explorer", f"/select,{target}"])
-                return
-            if target.parent.is_dir():
-                os.startfile(str(target.parent))
+            if raw and reveal_path_in_explorer(raw):
                 return
         except Exception as exc:
             logger.warning("打开文件所在目录失败: %s", exc)
         messagebox.showinfo("提示", f"本地路径不存在或已移动：\n{target}", parent=self._root)
 
     def _open_file_folder(self, rec: Any) -> None:
-        self._open_local_path_folder(Path(rec.local_abs_path))
+        raw_path = str(getattr(rec, "local_abs_path", "") or "").strip()
+        if not raw_path:
+            messagebox.showinfo("提示", "该记录缺少有效的本地路径。", parent=self._root)
+            return
+        self._open_local_path_folder(Path(raw_path))
 
     def _render_file_row(
         self,
@@ -4231,7 +4344,8 @@ class NormSyncApp:
         body = ctk.CTkFrame(row, fg_color="transparent", cursor="hand2")
         body.pack(fill=tk.X, padx=12, pady=10)
 
-        abs_path = Path(str(item.get("abs_path") or ""))
+        abs_path_raw = str(item.get("abs_path") or "").strip()
+        abs_path: Path | str = Path(abs_path_raw) if abs_path_raw else ""
         actions = ctk.CTkFrame(body, fg_color="transparent")
         actions.pack(side=tk.RIGHT, anchor=tk.CENTER, padx=(14, 0))
         self._row_action_btn(
@@ -4446,12 +4560,30 @@ class NormSyncApp:
 
         remote_dir = str(item.get("remote_rel_dir") or "").strip("/")
         media_id = str(item.get("media_id") or "")
+
+        if media_id and item.get("_kb_id"):
+            ctk.CTkButton(
+                line1,
+                text="删除云端",
+                width=72,
+                height=24,
+                corner_radius=7,
+                fg_color=p.btn_bg,
+                hover_color=p.btn_hover,
+                text_color=p.accent_red,
+                border_width=1,
+                border_color=p.btn_border,
+                font=DesignTokens.FONT_CAPTION,
+                cursor="hand2",
+                command=lambda cur=dict(item): self._delete_remote_only_items([cur]),
+            ).pack(side=tk.RIGHT)
+
         meta: List[str] = []
         if remote_dir:
             meta.append(f"云端目录：{remote_dir}")
         if media_id:
             meta.append(f"ID: {media_id}")
-        meta.append("仅存在于 IMA 云端，程序不会自动删除")
+        meta.append("仅存在于 IMA 云端（不会自动删除，可点击右侧手动清理）")
 
         ctk.CTkLabel(
             body,
@@ -4798,10 +4930,38 @@ class NormSyncApp:
 
         subtab_host = ctk.CTkFrame(outer, fg_color="transparent")
         subtab_host.pack(fill=tk.BOTH, expand=True)
+        self._settings_subtab_host = subtab_host
+        return outer
+
+    def _ensure_settings_subtab_built(self, subtab_key: str) -> Optional[ctk.CTkFrame]:
+        """按需构建设置页指定子页，避免打开设置页时一次性创建全部 5 个子页的数百个控件。"""
+        if subtab_key in self._settings_subtab_frames:
+            return self._settings_subtab_frames[subtab_key]
+        host = self._settings_subtab_host
+        if host is None:
+            return None
+        builders: Dict[str, Callable[[tk.Misc], ctk.CTkFrame]] = {
+            "general": self._build_settings_general_subtab,
+            "sync": self._build_settings_sync_subtab,
+            "credentials": self._build_settings_credentials_subtab,
+            "logs": self._build_settings_logs_subtab,
+            "about": self._build_settings_about_subtab,
+        }
+        builder = builders.get(subtab_key)
+        if builder is None:
+            return None
+        frame = builder(host)
+        self._settings_subtab_frames[subtab_key] = frame
+        return frame
+
+    def _build_settings_general_subtab(self, subtab_host: tk.Misc) -> ctk.CTkFrame:
+        p = self._palette
+        cfg = self._controller.config
+        if not self._swatch_icons:
+            self._swatch_icons = self._build_swatch_icons()
 
         # ── 子页 1：通用与外观 ────────────────────────────────────────
         tab_general = ctk.CTkFrame(subtab_host, fg_color="transparent")
-        self._settings_subtab_frames["general"] = tab_general
         sc_general = _AutoHideScrollableFrame(tab_general, fg_color="transparent")
         sc_general.pack(fill=tk.BOTH, expand=True)
         self._settings_subtab_scrolls["general"] = sc_general
@@ -4909,10 +5069,15 @@ class NormSyncApp:
             self._auto_sync_launch_var,
             self._on_toggle_auto_sync_launch,
         ).pack(side=tk.RIGHT)
+        return tab_general
+
+    def _build_settings_sync_subtab(self, subtab_host: tk.Misc) -> ctk.CTkFrame:
+        p = self._palette
+        t = DesignTokens
+        cfg = self._controller.config
 
         # ── 子页 2：同步与安全 ────────────────────────────────────────
         tab_sync = ctk.CTkFrame(subtab_host, fg_color="transparent")
-        self._settings_subtab_frames["sync"] = tab_sync
         sc_sync = _AutoHideScrollableFrame(tab_sync, fg_color="transparent")
         sc_sync.pack(fill=tk.BOTH, expand=True)
         self._settings_subtab_scrolls["sync"] = sc_sync
@@ -4989,6 +5154,154 @@ class NormSyncApp:
             command=self._save_settings,
         ).pack(side=tk.RIGHT)
 
+        # ── 独立静默后台 API 全自动同步卡片（彻底脱离 ima.copilot.exe 客户端窗口）──
+        self._section_label(sc_sync, "IMA 后台静默 API 全自动同步")
+        c_desk = self._card(sc_sync)
+        c_desk.pack(fill=tk.X)
+        d_in = ctk.CTkFrame(c_desk, fg_color="transparent")
+        d_in.pack(fill=tk.X, padx=18, pady=14)
+
+        self._set_desktop_auto_var = tk.BooleanVar(value=cfg.desktop_automation_enabled)
+        self._set_auto_folders_var = tk.BooleanVar(value=cfg.auto_create_folders)
+        self._set_sync_empty_folders_var = tk.BooleanVar(value=cfg.sync_empty_folders)
+        self._set_auto_rename_move_var = tk.BooleanVar(value=cfg.auto_rename_move)
+        self._set_auto_update_var = tk.BooleanVar(value=cfg.auto_update_content)
+        self._set_delete_policy_var = tk.StringVar(value=cfg.delete_policy)
+
+        desk_status = self._controller.get_desktop_operator_status()
+        ds_top = ctk.CTkFrame(d_in, fg_color="transparent")
+        ds_top.pack(fill=tk.X, pady=(0, 8))
+        ds_bg = p.pill_green_bg if desk_status.available else p.pill_amber_bg
+        ds_bd = p.pill_green_border if desk_status.available else p.pill_amber_border
+        ds_fg = p.pill_green_fg if desk_status.available else p.pill_amber_fg
+        self._desk_status_badge = ctk.CTkFrame(
+            ds_top, fg_color=ds_bg, border_width=1, border_color=ds_bd, corner_radius=10
+        )
+        self._desk_status_badge.pack(side=tk.LEFT)
+        self._desk_status_lbl = ctk.CTkLabel(
+            self._desk_status_badge,
+            text="● 已授权就绪" if desk_status.available else "● 待扫码授权",
+            height=20,
+            font=t.FONT_BADGE,
+            text_color=ds_fg,
+        )
+        self._desk_status_lbl.pack(padx=9, pady=2)
+        self._desk_summary_lbl = ctk.CTkLabel(
+            ds_top,
+            text=desk_status.message,
+            font=t.FONT_CAPTION,
+            text_color=p.text_secondary,
+            anchor=tk.W,
+        )
+        self._desk_summary_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(10, 12))
+        ctk.CTkButton(
+            ds_top,
+            text="清除",
+            width=58,
+            height=30,
+            corner_radius=9,
+            fg_color=p.btn_bg,
+            hover_color=p.btn_hover,
+            text_color=p.accent_red,
+            border_width=1,
+            border_color=p.btn_border,
+            font=t.FONT_CAPTION,
+            cursor="hand2",
+            command=self._on_clear_backend_session,
+        ).pack(side=tk.RIGHT)
+        self._outline_btn(
+            ds_top,
+            "测试后台连接",
+            self._on_test_desktop_connection,
+            width=108,
+            height=30,
+        ).pack(side=tk.RIGHT, padx=(0, 8))
+
+        ds_auth_bar = ctk.CTkFrame(d_in, fg_color="transparent")
+        ds_auth_bar.pack(fill=tk.X, pady=(2, 4))
+        ctk.CTkButton(
+            ds_auth_bar,
+            text="扫码登录授权",
+            width=132,
+            height=32,
+            corner_radius=9,
+            fg_color=p.cta_bg,
+            hover_color=p.cta_hover,
+            text_color=p.cta_fg,
+            font=t.FONT_BODY_BOLD,
+            cursor="hand2",
+            command=self._on_qr_login_backend,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        self._outline_btn(
+            ds_auth_bar,
+            "从剪贴板导入会话",
+            self._on_paste_backend_session,
+            width=142,
+            height=32,
+        ).pack(side=tk.LEFT, padx=(0, 10))
+        ctk.CTkLabel(
+            ds_auth_bar,
+            text="仅需独立扫码一次，凭证加密存于 Windows 凭据管理器并自动续期，全程后台静默运行。",
+            font=t.FONT_MICRO,
+            text_color=p.text_muted,
+            anchor=tk.W,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        self._divider(d_in)
+        desk_toggles: List[Tuple[str, str, tk.BooleanVar]] = [
+            (
+                "启用 IMA 后台静默 API 全自动同步",
+                "纯后台直连 IMA 接口补齐新建目录/改名/移动/删除能力（零窗口闪烁，彻底无需运行 IMA 客户端）",
+                self._set_desktop_auto_var,
+            ),
+            (
+                "自动新建多级文件夹",
+                "本地新建子目录时自动在 IMA 知识库中同步建立对应目录并上传文件",
+                self._set_auto_folders_var,
+            ),
+            (
+                "同步空文件夹与自动清理空壳目录",
+                "同步创建本地空目录；本地目录删除且云端已清空时自动清理空壳文件夹",
+                self._set_sync_empty_folders_var,
+            ),
+            (
+                "自动同步改名与移动目录（含整目录改名优化）",
+                "本地文件或整个文件夹改名/移动时，自动在 IMA 中同步改名与移动",
+                self._set_auto_rename_move_var,
+            ),
+            (
+                "文件内容修改时自动覆盖更新",
+                "先通过 OpenAPI 上传新版并确认入库，再自动移除 IMA 旧版（零数据丢失）",
+                self._set_auto_update_var,
+            ),
+        ]
+        for idx, (title_txt, sub_txt, bvar) in enumerate(desk_toggles):
+            if idx > 0:
+                self._divider(d_in)
+            _, r_d = self._setting_list_row(d_in, title_txt, sub_txt)
+            self._create_bound_toggle_switch(r_d, bvar, self._on_toggle_desktop_auto).pack(side=tk.RIGHT)
+
+        self._divider(d_in)
+        _, r_dp = self._setting_list_row(
+            d_in,
+            "本地删除同步策略",
+            "保留空盘与批量超阈值熔断红线；推荐「确认后一键删」（软件内点删除云端即自动同步删）",
+        )
+        policy_label_map = {
+            "confirm": "确认后一键删",
+            "auto": "自动同步删除",
+            "keep_remote": "仅增不删",
+        }
+        cur_policy_lbl = policy_label_map.get(cfg.delete_policy, "确认后一键删")
+        self._delete_policy_seg = _SegmentedPillControl(
+            r_dp,
+            values=["确认后一键删", "自动同步删除", "仅增不删"],
+            initial=cur_policy_lbl,
+            palette=p,
+            command=self._on_delete_policy_changed,
+        )
+        self._delete_policy_seg.pack(side=tk.RIGHT)
+
         self._section_label(sc_sync, "配置跨机迁移")
         c_mig = self._card(sc_sync)
         c_mig.pack(fill=tk.X, pady=(0, 8))
@@ -5001,10 +5314,14 @@ class NormSyncApp:
         )
         self._outline_btn(r_mig, "导入配置", self._import_config, width=88, height=32).pack(side=tk.RIGHT)
         self._outline_btn(r_mig, "导出配置", self._export_config, width=88, height=32).pack(side=tk.RIGHT, padx=(0, 8))
+        return tab_sync
+
+    def _build_settings_credentials_subtab(self, subtab_host: tk.Misc) -> ctk.CTkFrame:
+        p = self._palette
+        t = DesignTokens
 
         # ── 子页 3：IMA OpenAPI 凭证（状态检测 + 官网引导 + 一键快捷设置）────────
         tab_cred = ctk.CTkFrame(subtab_host, fg_color="transparent")
-        self._settings_subtab_frames["credentials"] = tab_cred
         sc_cred = _AutoHideScrollableFrame(tab_cred, fg_color="transparent")
         sc_cred.pack(fill=tk.BOTH, expand=True)
         self._settings_subtab_scrolls["credentials"] = sc_cred
@@ -5237,10 +5554,14 @@ class NormSyncApp:
             cursor="hand2",
             command=self._save_credentials,
         ).pack(side=tk.RIGHT)
+        return tab_cred
+
+    def _build_settings_logs_subtab(self, subtab_host: tk.Misc) -> ctk.CTkFrame:
+        p = self._palette
+        t = DesignTokens
 
         # ── 子页 4：运行日志（顶部筛选栏固定，下方独立全高滚动）────────────
         tab_logs = ctk.CTkFrame(subtab_host, fg_color="transparent")
-        self._settings_subtab_frames["logs"] = tab_logs
 
         c_log = self._card(tab_logs)
         c_log.pack(fill=tk.BOTH, expand=True, padx=(0, SCROLLBAR_GUTTER))
@@ -5314,10 +5635,14 @@ class NormSyncApp:
         sc_logs.pack(fill=tk.BOTH, expand=True)
         self._settings_subtab_scrolls["logs"] = sc_logs
         self._settings_logs_host = sc_logs
+        return tab_logs
+
+    def _build_settings_about_subtab(self, subtab_host: tk.Misc) -> ctk.CTkFrame:
+        p = self._palette
+        t = DesignTokens
 
         # ── 子页 5：关于 IMA Sync ────────────────────────────────────
         tab_about = ctk.CTkFrame(subtab_host, fg_color="transparent")
-        self._settings_subtab_frames["about"] = tab_about
         sc_about = _AutoHideScrollableFrame(tab_about, fg_color="transparent")
         sc_about.pack(fill=tk.BOTH, expand=True)
         self._settings_subtab_scrolls["about"] = sc_about
@@ -5389,14 +5714,13 @@ class NormSyncApp:
         lg_cp_btn = self._row_action_btn(r_lg, "复制路径", lambda: None)
         lg_cp_btn.configure(command=lambda b=lg_cp_btn, txt=str(log_path): _copy_path_feedback(txt, b))
         lg_cp_btn.pack(side=tk.RIGHT, padx=(0, 6))
-
-        self._refresh_credentials_card()
-        self._switch_settings_subtab(self._settings_subtab)
-        return outer
+        return tab_about
 
     def _switch_settings_subtab(self, subtab_key: str) -> None:
-        if subtab_key not in self._settings_subtab_frames:
+        valid_keys = {k for k, _ in SETTINGS_SUBTABS}
+        if subtab_key not in valid_keys:
             subtab_key = "general"
+        self._ensure_settings_subtab_built(subtab_key)
         self._settings_subtab = subtab_key
         p = self._palette
         t = DesignTokens
@@ -5842,6 +6166,7 @@ class NormSyncApp:
         self._root.state("normal")
         self._root.lift()
         self._root.focus_force()
+        self._refresh_all()
 
     def _on_window_unmap(self, event: tk.Event) -> None:
         if (
@@ -6153,15 +6478,19 @@ class NormSyncApp:
     # ------------------------------------------------------------------
     def _apply_effective_theme(self, effective_mode: str) -> None:
         cfg = self._controller.config
+        self._close_popup_menu()
+        # 先销毁旧壳再切换 CTk 外观模式，避免 AppearanceModeTracker 对即将销毁的旧控件白做一次全量 Canvas 重绘
+        self._cancel_sync_anim_timers()
+        if self._shell is not None:
+            self._shell.destroy()
+            self._shell = None
         ctk.set_appearance_mode("Light" if effective_mode == "light" else "Dark")
         self._palette = get_palette(
             effective_mode,
             accent=cfg.accent_color,
             pure_black=cfg.pure_black,
         )
-        self._close_popup_menu()
         self._build_shell()
-        self._refresh_all()
 
     def _on_theme_changed(self, value: str) -> None:
         if value == "浅色模式":
@@ -6220,6 +6549,111 @@ class NormSyncApp:
         )
         self._refresh_all()
 
+    def _refresh_backend_operator_card(self) -> None:
+        p = self._palette
+        st = self._controller.get_desktop_operator_status()
+        if hasattr(self, "_desk_status_badge") and self._desk_status_badge.winfo_exists():
+            self._desk_status_badge.configure(
+                fg_color=p.pill_green_bg if st.available else p.pill_amber_bg,
+                border_color=p.pill_green_border if st.available else p.pill_amber_border,
+            )
+            self._desk_status_lbl.configure(
+                text="● 已授权就绪" if st.available else "● 待扫码授权",
+                text_color=p.pill_green_fg if st.available else p.pill_amber_fg,
+            )
+            self._desk_summary_lbl.configure(text=st.message)
+
+    def _on_toggle_desktop_auto(self) -> None:
+        cfg = self._controller.config
+        cfg.desktop_automation_enabled = bool(self._set_desktop_auto_var.get())
+        cfg.auto_create_folders = bool(self._set_auto_folders_var.get())
+        cfg.sync_empty_folders = bool(self._set_sync_empty_folders_var.get())
+        cfg.auto_rename_move = bool(self._set_auto_rename_move_var.get())
+        cfg.auto_update_content = bool(self._set_auto_update_var.get())
+        self._controller.save_config(cfg)
+        self._set_status_bar(
+            "已更新 IMA 后台静默 API 全自动同步开关并即时生效。"
+            if cfg.desktop_automation_enabled
+            else "已关闭后台扩展管理接口，切换回纯官方 OpenAPI 只增模式。"
+        )
+        self._refresh_all()
+
+    def _on_delete_policy_changed(self, label: str) -> None:
+        reverse_map = {
+            "确认后一键删": "confirm",
+            "自动同步删除": "auto",
+            "仅增不删": "keep_remote",
+        }
+        policy = reverse_map.get(label, "confirm")
+        self._set_delete_policy_var.set(policy)
+        cfg = self._controller.config
+        cfg.delete_policy = policy
+        cfg.auto_delete_remote = (policy == "auto")
+        self._controller.save_config(cfg)
+        self._set_status_bar(f"已切换本地删除同步策略为「{label}」。")
+        self._refresh_all()
+
+    def _on_qr_login_backend(self) -> None:
+        def job() -> str:
+            _sess, msg = self._controller.authorize_web_session_via_qr()
+            self._root.after(0, self._refresh_backend_operator_card)
+            return msg
+
+        self._run_async("微信扫码授权 IMA 后台静默 API", job)
+
+    def _on_paste_backend_session(self) -> None:
+        try:
+            raw = self._root.clipboard_get()
+        except tk.TclError:
+            messagebox.showwarning("剪贴板为空", "剪贴板中未读取到文本内容。", parent=self._root)
+            return
+
+        def job() -> str:
+            _sess, msg = self._controller.save_web_session_from_text(raw)
+            self._root.after(0, self._refresh_backend_operator_card)
+            return msg
+
+        self._run_async("从剪贴板导入并验证 IMA 后台会话", job)
+
+    def _on_clear_backend_session(self) -> None:
+        st = self._controller.get_web_session_status()
+        if not st.configured:
+            self._set_status_bar("当前尚未保存后台授权会话。")
+            return
+        if not messagebox.askyesno(
+            "确认清除后台授权",
+            "确定从 Windows 凭据管理器中清除 IMA 后台静默 API 会话吗？\n（不影响 OpenAPI 密钥与已同步文件）",
+            parent=self._root,
+        ):
+            return
+        self._controller.clear_web_session()
+        self._refresh_backend_operator_card()
+        self._set_status_bar("已清除 IMA 后台静默 API 授权会话。")
+
+    def _on_test_desktop_connection(self) -> None:
+        def job() -> str:
+            ok, msg = self._controller.test_desktop_operator_connection()
+
+            def _apply() -> None:
+                p = self._palette
+                if hasattr(self, "_desk_status_badge") and self._desk_status_badge.winfo_exists():
+                    self._desk_status_badge.configure(
+                        fg_color=p.pill_green_bg if ok else p.pill_red_bg,
+                        border_color=p.pill_green_border if ok else p.pill_red_border,
+                    )
+                    self._desk_status_lbl.configure(
+                        text="● 已连通" if ok else "● 验证未通过",
+                        text_color=p.pill_green_fg if ok else p.pill_red_fg,
+                    )
+                    self._desk_summary_lbl.configure(text=msg)
+
+            self._root.after(0, _apply)
+            if not ok:
+                raise RuntimeError(msg)
+            return msg
+
+        self._run_async("测试 IMA 后台静默 API 连接", job)
+
     def _on_toggle_autostart(self) -> None:
         enabled = self._autostart_var.get()
         try:
@@ -6268,6 +6702,14 @@ class NormSyncApp:
             delete_max_batch_count=delete_max_batch,
             delete_grace_hours=delete_grace_hours,
             test_kb_only=self._set_test_only_var.get(),
+            desktop_automation_enabled=self._set_desktop_auto_var.get(),
+            auto_create_folders=self._set_auto_folders_var.get(),
+            sync_empty_folders=self._set_sync_empty_folders_var.get(),
+            auto_rename_move=self._set_auto_rename_move_var.get(),
+            auto_update_content=self._set_auto_update_var.get(),
+            delete_policy=self._set_delete_policy_var.get(),
+            auto_delete_remote=(self._set_delete_policy_var.get() == "auto"),
+            ima_exe_path=old.ima_exe_path,
             theme_mode=old.theme_mode,
             accent_color=old.accent_color,
             pure_black=old.pure_black,
@@ -6410,10 +6852,22 @@ class NormSyncApp:
                 pass
         self._sync_spin_tick()
 
+    def _ensure_spin_frames(self) -> None:
+        if self._refresh_spin_frames_18:
+            return
+        spin_pils = render_refresh_spin_frames(color_hex=self._palette.accent, size_px=36, steps=12)
+        self._refresh_spin_frames_18 = [
+            ctk.CTkImage(light_image=im, dark_image=im, size=(18, 18)) for im in spin_pils
+        ]
+        self._refresh_spin_frames_15 = [
+            ctk.CTkImage(light_image=im, dark_image=im, size=(15, 15)) for im in spin_pils
+        ]
+
     def _sync_spin_tick(self) -> None:
         self._spin_after_id = None
         if self._quitting or not self._busy:
             return
+        self._ensure_spin_frames()
         if not self._refresh_spin_frames_18:
             return
         idx = self._spin_frame_idx % len(self._refresh_spin_frames_18)
@@ -6536,29 +6990,21 @@ class NormSyncApp:
         self._filter_var.set(current_label)
         self._rebuild_files_kb_pills(tasks)
 
-    def _refresh_all(self) -> None:
-        self._sync_filter_menus()
+    def _refresh_overview_tab(self) -> None:
+        """仅刷新概览页 Hero 卡、2×2 KPI 态势及知识库通道列表（零多余重绘）。"""
+        if "概览" not in self._tab_frames or self._hero_card is None:
+            return
         global_snap = self._controller.get_dashboard_snapshot(ALL_KBS_SCOPE)
         cfg = self._controller.config
         p = self._palette
-
-        # 主控 Hero 卡状态徽章、圆形大按钮配色与文案
         tasks = self._controller.list_kb_tasks()
         enabled_cnt = sum(1 for t in tasks if t.enabled)
         manual_del_total = global_snap.stats.manual_required + global_snap.stats.delete_candidates
 
-        if global_snap.run_state.startswith("运行监控中"):
-            self._hero_state_key = "running"
-            self._hero_status_var.set("● 监控中")
-            self._hero_status_badge.configure(fg_color=p.pill_green_bg)
-            self._hero_status_lbl.configure(text_color=p.pill_green_fg)
-            self._hero_card.configure(border_color=p.card_border)
-        else:
-            self._hero_state_key = "idle"
-            self._hero_status_var.set("● 未监控" if tasks else "● 未配置")
-            self._hero_status_badge.configure(fg_color=p.pill_muted_bg)
-            self._hero_status_lbl.configure(text_color=p.pill_muted_fg)
-            self._hero_card.configure(border_color=p.card_border)
+        is_running = global_snap.run_state.startswith("运行监控中")
+        new_hero_state = "running" if is_running else "idle"
+        self._hero_state_key = new_hero_state
+        self._hero_status_var.set("● 监控中" if is_running else ("● 未监控" if tasks else "● 未配置"))
 
         if self._hero_sync_now_btn is not None:
             if tasks:
@@ -6566,8 +7012,6 @@ class NormSyncApp:
                     self._hero_sync_now_btn.pack(side=tk.LEFT, padx=(4, 0))
             else:
                 self._hero_sync_now_btn.pack_forget()
-
-        self._update_hero_button_visual()
 
         running_cnt = sum(
             1 for t in tasks if self._controller.get_kb_runtime_state(t.ima_kb_id)[0] == "运行监控中"
@@ -6602,54 +7046,95 @@ class NormSyncApp:
             else:
                 self._alert_banner.pack_forget()
 
-        # 右侧 2×2 文件态势数字与语义高亮
+        # 右侧 2×2 文件态势数字
         self._metric_vars["synced"].set(str(global_snap.stats.synced))
         self._metric_vars["pending"].set(str(global_snap.stats.pending))
         self._metric_vars["manual_del"].set(str(manual_del_total))
         self._metric_vars["failed"].set(str(global_snap.stats.failed))
 
-        if "synced" in self._metric_dot_labels:
-            self._metric_dot_labels["synced"].configure(
-                text_color=p.accent_green if global_snap.stats.synced > 0 else p.text_muted
-            )
-        if "pending" in self._metric_dot_labels:
-            self._metric_dot_labels["pending"].configure(
-                text_color=p.toggle_on_bg if global_snap.stats.pending > 0 else p.text_muted
-            )
-        if "manual_del" in self._metric_dot_labels:
-            self._metric_dot_labels["manual_del"].configure(
-                text_color=p.accent_amber if manual_del_total > 0 else p.text_muted
-            )
-        if "failed" in self._metric_dot_labels:
-            self._metric_dot_labels["failed"].configure(
-                text_color=p.accent_red if global_snap.stats.failed > 0 else p.text_muted
-            )
-        if "pending" in self._metric_value_labels:
-            self._metric_value_labels["pending"].configure(
-                text_color=p.toggle_on_bg if global_snap.stats.pending > 0 else p.text_primary
-            )
-        if "manual_del" in self._metric_value_labels:
-            self._metric_value_labels["manual_del"].configure(
-                text_color=p.accent_amber if manual_del_total > 0 else p.text_primary
-            )
-        if "failed" in self._metric_value_labels:
-            self._metric_value_labels["failed"].configure(
-                text_color=p.accent_red if global_snap.stats.failed > 0 else p.text_primary
-            )
+        # 仅当语义状态或主题发生变化时才调用 CTk configure，避免定时刷新触发无意义的 Canvas 重绘
+        visual_fp = (
+            p.mode,
+            p.accent_key,
+            p.pure_black,
+            new_hero_state,
+            global_snap.stats.synced > 0,
+            global_snap.stats.pending > 0,
+            manual_del_total > 0,
+            global_snap.stats.failed > 0,
+        )
+        if visual_fp != self._overview_hero_visual_fp:
+            self._overview_hero_visual_fp = visual_fp
+            if is_running:
+                if self._hero_status_badge is not None:
+                    self._hero_status_badge.configure(fg_color=p.pill_green_bg)
+                if self._hero_status_lbl is not None:
+                    self._hero_status_lbl.configure(text_color=p.pill_green_fg)
+            else:
+                if self._hero_status_badge is not None:
+                    self._hero_status_badge.configure(fg_color=p.pill_muted_bg)
+                if self._hero_status_lbl is not None:
+                    self._hero_status_lbl.configure(text_color=p.pill_muted_fg)
+            self._hero_card.configure(border_color=p.card_border)
+            self._update_hero_button_visual()
 
-        # 概览页已启用知识库、知识库管理页全量列表与详情页（仅数据变更时重绘，零闪烁）
+            if "synced" in self._metric_dot_labels:
+                self._metric_dot_labels["synced"].configure(
+                    text_color=p.accent_green if global_snap.stats.synced > 0 else p.text_muted
+                )
+            if "pending" in self._metric_dot_labels:
+                self._metric_dot_labels["pending"].configure(
+                    text_color=p.toggle_on_bg if global_snap.stats.pending > 0 else p.text_muted
+                )
+            if "manual_del" in self._metric_dot_labels:
+                self._metric_dot_labels["manual_del"].configure(
+                    text_color=p.accent_amber if manual_del_total > 0 else p.text_muted
+                )
+            if "failed" in self._metric_dot_labels:
+                self._metric_dot_labels["failed"].configure(
+                    text_color=p.accent_red if global_snap.stats.failed > 0 else p.text_muted
+                )
+            if "pending" in self._metric_value_labels:
+                self._metric_value_labels["pending"].configure(
+                    text_color=p.toggle_on_bg if global_snap.stats.pending > 0 else p.text_primary
+                )
+            if "manual_del" in self._metric_value_labels:
+                self._metric_value_labels["manual_del"].configure(
+                    text_color=p.accent_amber if manual_del_total > 0 else p.text_primary
+                )
+            if "failed" in self._metric_value_labels:
+                self._metric_value_labels["failed"].configure(
+                    text_color=p.accent_red if global_snap.stats.failed > 0 else p.text_primary
+                )
+
         self._rebuild_overview_channels()
-        self._rebuild_kbs_page()
-        if self._active_tab == "知识库详情":
+
+    def _refresh_all(self) -> None:
+        """仅刷新当前可见页面数据，未打开的隐藏页面在切换进入时再即时刷新。"""
+        active = self._active_tab
+        if active == "概览":
+            self._refresh_overview_tab()
+        elif active == "知识库":
+            tasks = self._controller.list_kb_tasks()
+            enabled_cnt = sum(1 for t in tasks if t.enabled)
+            self._kbs_count_var.set(f"{enabled_cnt}/{len(tasks)} 已启用" if tasks else "")
+            self._rebuild_kbs_page()
+        elif active == "知识库详情":
             self._rebuild_kb_detail()
-
-        # 合并后的文件与待处理视图
-        self._refresh_files_view()
-
-        self._refresh_logs()
+        elif active == "同步":
+            self._sync_filter_menus()
+            self._refresh_files_view()
+        elif active == "设置":
+            if self._settings_subtab == "logs":
+                self._refresh_logs()
+            elif self._settings_subtab == "credentials":
+                self._refresh_credentials_card()
 
     def _refresh_files_view(self, *, force: bool = False) -> None:
-        counts = self._controller.get_file_filter_counts(self._filter_kb_id)
+        counts = self._controller.get_file_filter_counts(self._filter_kb_id, allow_sync_scan=False)
+        self._warmup_skipped_counts_async(
+            None if self._filter_kb_id == ALL_KBS_SCOPE else [self._filter_kb_id]
+        )
         self._update_filter_pill_styles(counts)
 
         host = self._files_list_host
@@ -6660,7 +7145,7 @@ class NormSyncApp:
         show_kb_tag = self._filter_kb_id == ALL_KBS_SCOPE
 
         if self._file_status_filter == FILE_FILTER_UNSUPPORTED:
-            items = self._controller.list_unsupported_items(self._filter_kb_id)
+            items = self._controller.list_unsupported_items(self._filter_kb_id, allow_sync_scan=False)
             total_cnt = len(items)
             visible_items = items[: self._files_visible_limit]
             fp = (
@@ -6994,15 +7479,21 @@ class NormSyncApp:
 
     def _auto_refresh_tick(self) -> None:
         if not self._quitting and not self._busy:
-            # 当设为“跟随设备”时，定时检测系统深浅主题变化并自动热切换
-            if (self._controller.config.theme_mode or "system").lower() == "system":
-                resolved = resolve_theme_mode("system")
-                if resolved != self._palette.mode:
-                    self._apply_effective_theme(resolved)
+            # 窗口隐藏在托盘时跳过界面轮询重绘，恢复显示时再即时刷新
+            try:
+                is_visible = bool(self._root.winfo_viewable())
+            except Exception:
+                is_visible = False
+            if is_visible:
+                # 当设为“跟随设备”时，定时检测系统深浅主题变化并自动热切换
+                if (self._controller.config.theme_mode or "system").lower() == "system":
+                    resolved = resolve_theme_mode("system")
+                    if resolved != self._palette.mode:
+                        self._apply_effective_theme(resolved)
+                    else:
+                        self._refresh_all()
                 else:
                     self._refresh_all()
-            else:
-                self._refresh_all()
         self._schedule_auto_refresh()
 
     # ------------------------------------------------------------------
@@ -7024,16 +7515,34 @@ class NormSyncApp:
         *,
         uploaded: int = 0,
         resolved: int = 0,
+        summary: Any = None,
     ) -> str:
-        """按全局/指定范围的实时统计口径生成底部状态条文案，与上方 4 张 KPI 卡片数字严格一致。"""
+        """按全局/指定范围的实时统计口径生成底部状态条文案，完整展示各类自动镜像同步成果。"""
         st = self._controller.get_dashboard_snapshot(scope).stats
         manual_del = st.manual_required + st.delete_candidates
         parts: List[str] = []
         if uploaded > 0:
-            parts.append(f"本次上传 {uploaded}")
+            parts.append(f"上传 {uploaded}")
+        if summary is not None:
+            if getattr(summary, "folders_created", 0) > 0:
+                parts.append(f"新建目录 {summary.folders_created}")
+            if getattr(summary, "folders_renamed", 0) > 0:
+                parts.append(f"整目录改名 {summary.folders_renamed}")
+            if getattr(summary, "folders_deleted", 0) > 0:
+                parts.append(f"清理空目录 {summary.folders_deleted}")
+            if getattr(summary, "auto_renamed", 0) > 0:
+                parts.append(f"自动改名 {summary.auto_renamed}")
+            if getattr(summary, "auto_moved", 0) > 0:
+                parts.append(f"自动移动 {summary.auto_moved}")
+            if getattr(summary, "auto_updated", 0) > 0:
+                parts.append(f"覆盖更新 {summary.auto_updated}")
+            if getattr(summary, "auto_deleted", 0) > 0:
+                parts.append(f"自动删除 {summary.auto_deleted}")
+            if getattr(summary, "manual_healed", 0) > 0:
+                parts.append(f"自动修复 {summary.manual_healed}")
         if resolved > 0:
             parts.append(f"云端消项 {resolved}")
-        parts.append(f"已同步 {st.synced}，待同步 {st.pending}，需手动 {manual_del}，失败 {st.failed}")
+        parts.append(f"已同步 {st.synced}，待同步 {st.pending}，待处理 {manual_del}，失败 {st.failed}")
         return f"{prefix}：{'；'.join(parts)}"
 
     def _on_start_all(self) -> None:
@@ -7043,12 +7552,13 @@ class NormSyncApp:
                 "已开始监控",
                 ALL_KBS_SCOPE,
                 uploaded=res.uploaded,
+                summary=res,
             )
 
         self._run_async("启动全部知识库同步", job)
 
     def _on_sync_now(self, scope: str = ALL_KBS_SCOPE) -> None:
-        """统一同步动作：先与 IMA 云端核对消项，再扫描本地并上传新文件。"""
+        """统一同步动作：先与 IMA 云端核对消项，再扫描本地并执行全自动镜像同步。"""
         label = (
             "立即同步全部知识库"
             if scope == ALL_KBS_SCOPE
@@ -7069,6 +7579,7 @@ class NormSyncApp:
                 scope,
                 uploaded=res.uploaded,
                 resolved=resolved_total,
+                summary=res,
             )
 
         self._run_async(label, job)
@@ -7088,6 +7599,67 @@ class NormSyncApp:
             self._kb_detail_selected_uids.difference_update(uids)
             self._set_status_bar(f"已取消 {canceled} 个文件的删除提醒，保留云端文件。")
             self._refresh_all()
+
+    def _execute_delete_uids(self, uids: Sequence[str]) -> None:
+        if not uids:
+            return
+        if not messagebox.askyesno(
+            "确认删除云端文件",
+            f"确定通过后台静默 API 从 IMA 知识库永久删除所选的 {len(uids)} 个云端文件吗？\n"
+            "（本地文件不受影响，云端删除后不可恢复）",
+            parent=self._root,
+        ):
+            return
+
+        def job() -> str:
+            res = self._controller.execute_delete_candidates(uids)
+            deleted = int(res.get("deleted") or 0)
+            errors = list(res.get("errors") or [])
+            self._selected_file_uids.difference_update(uids)
+            self._kb_detail_selected_uids.difference_update(uids)
+            if errors:
+                raise RuntimeError(f"已删除 {deleted} 个，但有 {len(errors)} 个失败：{errors[0]}")
+            return f"已通过后台静默 API 删除 {deleted} 个云端文件。"
+
+        self._run_async("删除 IMA 云端文件", job)
+
+    def _auto_resolve_uids(self, uids: Sequence[str]) -> None:
+        if not uids:
+            return
+
+        def job() -> str:
+            res = self._controller.auto_resolve_manual_files(uids, allow_overwrite_conflict=True)
+            resolved = int(res.get("resolved") or 0)
+            errors = list(res.get("errors") or [])
+            self._selected_file_uids.difference_update(uids)
+            self._kb_detail_selected_uids.difference_update(uids)
+            if errors:
+                raise RuntimeError(f"已自动同步 {resolved} 个，但有 {len(errors)} 个失败：{errors[0]}")
+            return f"已自动同步对齐 {resolved} 个文件。"
+
+        self._run_async("自动同步对齐选中文件", job)
+
+    def _delete_remote_only_items(self, items: Sequence[Dict[str, Any]]) -> None:
+        if not items:
+            return
+        sample = str(items[0].get("normalized_title") or items[0].get("title") or "")
+        desc = f"「{sample}」" if len(items) == 1 else f"所选的 {len(items)} 个仅云端文件"
+        if not messagebox.askyesno(
+            "确认清理仅云端文件",
+            f"确定从 IMA 知识库永久删除 {desc} 吗？\n（仅删除 IMA 云端多余文件，删除后不可恢复）",
+            parent=self._root,
+        ):
+            return
+
+        def job() -> str:
+            res = self._controller.delete_remote_only_items(items)
+            deleted = int(res.get("deleted") or 0)
+            errors = list(res.get("errors") or [])
+            if errors:
+                raise RuntimeError(f"已删除 {deleted} 个，但有 {len(errors)} 个失败：{errors[0]}")
+            return f"已从 IMA 知识库清理 {deleted} 个仅云端文件。"
+
+        self._run_async("清理 IMA 仅云端文件", job)
 
     def _ignore_uids(self, uids: Sequence[str]) -> None:
         if not uids:

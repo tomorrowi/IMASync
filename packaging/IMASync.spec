@@ -2,12 +2,11 @@
 """IMA Sync Windows x64 PyInstaller 打包配置（--onedir 极速启动模式）。"""
 
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 PROJECT_ROOT = Path(SPECPATH).resolve().parent
 ICON_PATH = PROJECT_ROOT / "assets" / "app.ico"
 
-datas = collect_data_files("customtkinter")
+datas = []
 if ICON_PATH.is_file():
     datas.append((str(ICON_PATH), "assets"))
 
@@ -16,10 +15,7 @@ hiddenimports = [
     "win32ctypes.pywin32",
     "win32ctypes.pywin32.win32cred",
     "win32ctypes.pywin32.pywintypes",
-    "pystray._win32",
-    "PIL._tkinter_finder",
     "watchdog.observers.read_directory_changes",
-    *collect_submodules("customtkinter"),
 ]
 
 a = Analysis(
@@ -31,7 +27,41 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["matplotlib", "numpy", "scipy", "pandas", "pytest"],
+    excludes=[
+        "matplotlib",
+        "numpy",
+        "scipy",
+        "pandas",
+        "pytest",
+        "tkinter",
+        "customtkinter",
+        "pystray",
+        "PySide6.QtWebEngineCore",
+        "PySide6.QtWebEngineWidgets",
+        "PySide6.QtWebEngineQuick",
+        "PySide6.QtPdf",
+        "PySide6.QtPdfWidgets",
+        "PySide6.Qt3DCore",
+        "PySide6.Qt3DRender",
+        "PySide6.Qt3DInput",
+        "PySide6.Qt3DLogic",
+        "PySide6.Qt3DExtras",
+        "PySide6.QtMultimedia",
+        "PySide6.QtMultimediaWidgets",
+        "PySide6.QtQuick",
+        "PySide6.QtQuickWidgets",
+        "PySide6.QtQml",
+        "PySide6.QtDesigner",
+        "PySide6.QtCharts",
+        "PySide6.QtGraphs",
+        "PySide6.QtSql",
+        "PySide6.QtBluetooth",
+        "PySide6.QtNfc",
+        "PySide6.QtPositioning",
+        "PySide6.QtSensors",
+        "PySide6.QtSerialPort",
+        "PySide6.QtTest",
+    ],
     noarchive=False,
 )
 
